@@ -3,10 +3,8 @@ package sdjwt
 import (
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
@@ -15,8 +13,6 @@ import (
 )
 
 func Example() {
-	h := sha256.New()
-
 	issuerKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		panic(err)
@@ -27,18 +23,6 @@ func Example() {
 		panic(err)
 	}
 
-	disclosureName := sdjwt.NewDisclosure("John Doe", &sdjwt.DisclosureOptions{ClaimName: "name"})
-	disclosureEmail := sdjwt.NewDisclosure("john.doe@example.com", &sdjwt.DisclosureOptions{ClaimName: "email"})
-	disclosurePhone := sdjwt.NewDisclosure("+1234567890", &sdjwt.DisclosureOptions{ClaimName: "phone"})
-	disclosureFrenchNationality := sdjwt.NewDisclosure("FR", nil)
-	disclosureStreet := sdjwt.NewDisclosure("123 Main St", &sdjwt.DisclosureOptions{ClaimName: "street"})
-	disclosureZip := sdjwt.NewDisclosure("12345", &sdjwt.DisclosureOptions{ClaimName: "zip"})
-	disclosureAddress := sdjwt.NewDisclosure(map[string]any{
-		"_sd":   []any{disclosureStreet, disclosureZip},
-		"city":  "Anytown",
-		"state": "CA",
-	}, &sdjwt.DisclosureOptions{ClaimName: "address"})
-
 	// ========================= Issuance =========================
 	issuerSignerOpts := (&jose.SignerOptions{}).WithType("sd-jwt")
 	issuerSigner, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.PS256, Key: issuerKey}, issuerSignerOpts)
@@ -46,31 +30,30 @@ func Example() {
 		panic(err)
 	}
 
-	serialized, err := sdjwt.Signed(issuerSigner).Hash(h).Disclosures([]sdjwt.Disclosure{
-		disclosureName,
-		disclosureEmail,
-		disclosureAddress,
-		disclosureZip,
-		disclosureFrenchNationality,
-	}).Claims(map[string]any{
-		"iss": "https://issuer.luikyv.com",
-		"_sd": []any{
-			disclosureName.MustHash(h),
-			disclosureEmail.MustHash(h),
-			disclosurePhone.MustHash(h),
-			disclosureAddress.MustHash(h),
-			disclosureZip.MustHash(h),
+	exp := time.Now().Add(time.Hour * 999999)
+
+	serialized, err := sdjwt.Signed(issuerSigner).Claims(
+		jwt.Claims{
+			Issuer:  "https://issuer.luikyv.com",
+			Subject: "1234567890",
+			Expiry:  jwt.NewNumericDate(exp),
 		},
-		"_sd_alg":       "sha-256",
-		"nationalities": []any{"US", map[string]any{"...": disclosureFrenchNationality.MustHash(h)}, "DE"},
-		"sub":           "1234567890",
-		"exp":           time.Now().Add(time.Hour * 999999).Unix(),
-		"cnf": map[string]any{
-			"jwk": jose.JSONWebKey{
-				Key: holderKey.Public(),
+		map[string]any{
+			"name":  sdjwt.SD("John Doe"),
+			"email": sdjwt.SD("john.doe@example.com"),
+			"phone": sdjwt.SD("+1234567890"),
+			"address": map[string]any{
+				"street": sdjwt.SD("123 Main St"),
+				"zip":    sdjwt.SD("12345"),
+				"city":   "Anytown",
+				"state":  "CA",
+			},
+			"nationalities": []any{"US", sdjwt.SD("FR"), "DE"},
+			"cnf": map[string]any{
+				"jwk": jose.JSONWebKey{Key: holderKey.Public()},
 			},
 		},
-	}).Serialize()
+	).Serialize()
 	if err != nil {
 		panic(err)
 	}
@@ -78,7 +61,7 @@ func Example() {
 	fmt.Printf("SD-JWT:\n%s\n\n", serialized)
 
 	// ========================= Holder Verification =========================
-	sdJWT, err := sdjwt.ParseSigned(serialized, []jose.SignatureAlgorithm{jose.PS256}, nil)
+	sdJWT, err := sdjwt.ParseSigned(serialized, []jose.SignatureAlgorithm{jose.PS256})
 	if err != nil {
 		panic(err)
 	}
@@ -101,7 +84,15 @@ func Example() {
 		panic(err)
 	}
 
-	sdHash, err := sdJWT.Hash()
+	// Select disclosures first; sd_hash must cover the presented disclosures (spec §4.3.1).
+	presentedDisclosures := sdJWT.DisclosuresByNames("name", "address", "street", "zip")
+	for _, d := range sdJWT.Disclosures() {
+		if d.ClaimName() == "" { // array elements
+			presentedDisclosures = append(presentedDisclosures, d)
+		}
+	}
+
+	sdHash, err := sdJWT.Hash(presentedDisclosures)
 	if err != nil {
 		panic(err)
 	}
@@ -115,34 +106,22 @@ func Example() {
 		panic(err)
 	}
 
-	var presentedDisclosures []sdjwt.Disclosure
-	for _, d := range sdJWT.Disclosures {
-		if slices.Contains([]string{
-			disclosureName.ClaimName,
-			disclosureAddress.ClaimName,
-			disclosureFrenchNationality.ClaimName,
-		}, d.ClaimName) {
-			presentedDisclosures = append(presentedDisclosures, d)
-		}
-	}
-
-	serialized, err = sdJWT.Serialize(presentedDisclosures, keyBindingJWT)
+	presentation, err := sdJWT.Serialize(presentedDisclosures, keyBindingJWT)
 	if err != nil {
 		panic(err)
 	}
-	fmt.Printf("SD-JWT presented by the holder:\n%s\n\n", serialized)
+	fmt.Printf("SD-JWT presented by the holder:\n%s\n\n", presentation)
 
 	// ========================= Verifier Verification =========================
 	verifierSDJWT, err := sdjwt.ParseSigned(
-		serialized,
-		[]jose.SignatureAlgorithm{jose.PS256},
-		[]jose.SignatureAlgorithm{jose.RS256},
+		presentation,
+		[]jose.SignatureAlgorithm{jose.PS256, jose.RS256},
 	)
 	if err != nil {
 		panic(err)
 	}
 
-	if verifierSDJWT.KeyBindingJWT == nil {
+	if verifierSDJWT.KeyBindingJWT() == nil {
 		panic("key binding JWT is nil")
 	}
 
@@ -157,7 +136,7 @@ func Example() {
 	}
 
 	var keyBindingResolvedClaims map[string]any
-	if err := verifierSDJWT.KeyBindingJWT.Claims(confirmation.Confirmation.JWK.Public(), &keyBindingResolvedClaims); err != nil {
+	if err := verifierSDJWT.KeyBindingJWT().Claims(confirmation.Confirmation.JWK.Public(), &keyBindingResolvedClaims); err != nil {
 		panic(err)
 	}
 

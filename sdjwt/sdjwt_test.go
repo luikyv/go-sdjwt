@@ -17,976 +17,1436 @@ import (
 	"github.com/go-jose/go-jose/v4/jwt"
 )
 
-func TestNewDisclosure(t *testing.T) {
-	tests := []struct {
-		name     string
-		value    any
-		opts     *DisclosureOptions
-		expected Disclosure
-	}{
-		{
-			name:  "basic disclosure without options",
-			value: "test value",
-			opts:  nil,
-			expected: Disclosure{
-				Value: "test value",
-			},
-		},
-		{
-			name:  "disclosure with salt and claim name",
-			value: "secret value",
-			opts: &DisclosureOptions{
-				Salt:      "custom-salt",
-				ClaimName: "secret_claim",
-			},
-			expected: Disclosure{
-				Salt:      "custom-salt",
-				ClaimName: "secret_claim",
-				Value:     "secret value",
-			},
-		},
-		{
-			name:  "disclosure with only salt",
-			value: "another value",
-			opts: &DisclosureOptions{
-				Salt: "another-salt",
-			},
-			expected: Disclosure{
-				Salt:  "another-salt",
-				Value: "another value",
-			},
-		},
-	}
+// helpers
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := NewDisclosure(tt.value, tt.opts)
-
-			if tt.opts == nil || tt.opts.Salt == "" {
-				// Auto-generated salt should be present.
-				if result.Salt == "" {
-					t.Errorf("expected auto-generated salt, got empty string")
-				}
-				if len(result.Salt) != 22 { // base64.RawURLEncoding of 16 bytes.
-					t.Errorf("expected salt length 22, got %d", len(result.Salt))
-				}
-			} else {
-				if result.Salt != tt.expected.Salt {
-					t.Errorf("expected salt %s, got %s", tt.expected.Salt, result.Salt)
-				}
-			}
-
-			if result.ClaimName != tt.expected.ClaimName {
-				t.Errorf("expected claim name %s, got %s", tt.expected.ClaimName, result.ClaimName)
-			}
-			if result.Value != tt.expected.Value {
-				t.Errorf("expected value %v, got %v", tt.expected.Value, result.Value)
-			}
-		})
-	}
-}
-
-func TestDisclosure_Encode(t *testing.T) {
-	tests := []struct {
-		name       string
-		disclosure Disclosure
-	}{
-		{
-			name: "disclosure without claim name",
-			disclosure: Disclosure{
-				Salt:  "test-salt",
-				Value: "test value",
-			},
-		},
-		{
-			name: "disclosure with claim name",
-			disclosure: Disclosure{
-				Salt:      "test-salt",
-				ClaimName: "test_claim",
-				Value:     "test value",
-			},
-		},
-		{
-			name: "disclosure with complex value",
-			disclosure: Disclosure{
-				Salt:      "test-salt",
-				ClaimName: "complex_claim",
-				Value: map[string]any{
-					"nested": "value",
-					"number": 42,
-				},
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result, err := tt.disclosure.Encode()
-
-			if err != nil {
-				t.Errorf("unexpected error: %v", err)
-				return
-			}
-			if result == "" {
-				t.Errorf("expected non-empty result, got empty string")
-				return
-			}
-
-			// Verify the encoded string can be decoded back.
-			decoded, err := decodeDisclosure(result)
-			if err != nil {
-				t.Fatalf("failed to decode disclosure: %v", err)
-				return
-			}
-
-			if decoded.Salt != tt.disclosure.Salt {
-				t.Errorf("expected salt %s, got %s", tt.disclosure.Salt, decoded.Salt)
-			}
-			if decoded.ClaimName != tt.disclosure.ClaimName {
-				t.Errorf("expected claim name %s, got %s", tt.disclosure.ClaimName, decoded.ClaimName)
-			}
-			if fmt.Sprintf("%v", decoded.Value) != fmt.Sprintf("%v", tt.disclosure.Value) {
-				t.Errorf("expected value %v, got %v", tt.disclosure.Value, decoded.Value)
-			}
-		})
-	}
-}
-
-func TestDisclosure_Hash(t *testing.T) {
-	disclosure := Disclosure{
-		Salt:      "test-salt",
-		ClaimName: "test_claim",
-		Value:     "test value",
-	}
-
-	tests := []struct {
-		name         string
-		hashFunc     func() hash.Hash
-		algorithm    string
-		digestLength int
-	}{
-		{
-			name:         "SHA-256",
-			hashFunc:     sha256.New,
-			algorithm:    "sha-256",
-			digestLength: 43,
-		},
-		{
-			name:         "SHA-512",
-			hashFunc:     sha512.New,
-			algorithm:    "sha-512",
-			digestLength: 86,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			hash := tt.hashFunc()
-
-			result, err := disclosure.Hash(hash)
-			if err != nil {
-				t.Errorf("unexpected error: %v", err)
-				return
-			}
-			if result == "" {
-				t.Errorf("expected non-empty result, got empty string")
-				return
-			}
-			if len(result) != tt.digestLength {
-				t.Errorf("expected hash length %d, got %d", tt.digestLength, len(result))
-			}
-		})
-	}
-}
-
-func TestDisclosure_MustHash(t *testing.T) {
-	disclosure := Disclosure{
-		Salt:      "test-salt",
-		ClaimName: "test_claim",
-		Value:     "test value",
-	}
-
-	defer func() {
-		if r := recover(); r != nil {
-			t.Errorf("MustHash panicked: %v", r)
-		}
-	}()
-	result := disclosure.MustHash(sha256.New())
-	if result == "" {
-		t.Errorf("expected non-empty result, got empty string")
-	}
-
-	// Test that MustHash produces same result as Hash
-	hash1, err := disclosure.Hash(sha256.New())
-	if err != nil {
-		t.Errorf("Hash failed: %v", err)
-		return
-	}
-
-	hash2 := disclosure.MustHash(sha256.New())
-	if hash1 != hash2 {
-		t.Errorf("expected hash %s, got %s", hash1, hash2)
-	}
-}
-
-func TestSigned(t *testing.T) {
+func mustIssuerSigner(t *testing.T) (*rsa.PrivateKey, jose.Signer) {
+	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
-		t.Fatalf("failed to generate key: %v", err)
+		t.Fatalf("generate issuer key: %v", err)
 	}
-
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.PS256, Key: key}, nil)
+	sig, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.PS256, Key: key}, nil)
 	if err != nil {
-		t.Fatalf("failed to create signer: %v", err)
+		t.Fatalf("create issuer signer: %v", err)
 	}
-
-	builder := Signed(signer)
-	if builder == nil {
-		t.Error("expected non-nil builder")
-	}
+	return key, sig
 }
 
-func TestBuilder_Disclosures(t *testing.T) {
+func mustHolderSigner(t *testing.T) (*rsa.PrivateKey, jose.Signer) {
+	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
-		t.Fatalf("failed to generate key: %v", err)
+		t.Fatalf("generate holder key: %v", err)
 	}
-
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.PS256, Key: key}, nil)
+	sig, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: key}, nil)
 	if err != nil {
-		t.Fatalf("failed to create signer: %v", err)
+		t.Fatalf("create holder signer: %v", err)
 	}
+	return key, sig
+}
 
-	disclosures := []Disclosure{
-		NewDisclosure("value1", &DisclosureOptions{ClaimName: "claim1"}),
-		NewDisclosure("value2", &DisclosureOptions{ClaimName: "claim2"}),
-	}
+// ---------------------------------------------------------------------------
+// SD() wrapper
+// ---------------------------------------------------------------------------
 
-	builder := Signed(signer).Disclosures(disclosures)
-	if builder == nil {
-		t.Error("expected non-nil builder")
+func TestSD(t *testing.T) {
+	v := SD("hello")
+	if v.val != "hello" {
+		t.Errorf("expected value 'hello', got %v", v.val)
 	}
 }
 
-func TestBuilder_Claims(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatalf("failed to generate key: %v", err)
-	}
+// ---------------------------------------------------------------------------
+// Disclosure
+// ---------------------------------------------------------------------------
 
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.PS256, Key: key}, nil)
-	if err != nil {
-		t.Fatalf("failed to create signer: %v", err)
+func TestDisclosure_Encode_WithClaimName(t *testing.T) {
+	d := Disclosure{salt: "test-salt", claimName: "name", value: "John"}
+	encoded := d.Encode()
+	if encoded == "" {
+		t.Fatal("expected non-empty encoding")
 	}
-
-	claims := map[string]any{
-		"iss": "https://issuer.example.com",
-		"sub": "1234567890",
-		"exp": time.Now().Add(time.Hour).Unix(),
-	}
-
-	builder := Signed(signer).Claims(claims)
-	if builder == nil {
-		t.Error("expected non-nil builder")
+	// Calling again should return cached value.
+	if d.Encode() != encoded {
+		t.Error("Encode() not idempotent")
 	}
 }
 
-func TestBuilder_Hash(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatalf("failed to generate key: %v", err)
-	}
-
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.PS256, Key: key}, nil)
-	if err != nil {
-		t.Fatalf("failed to create signer: %v", err)
-	}
-
-	builder := Signed(signer).Hash(sha256.New())
-	if builder == nil {
-		t.Error("expected non-nil builder")
+func TestDisclosure_Encode_ArrayElement(t *testing.T) {
+	d := Disclosure{salt: "test-salt", value: "FR"}
+	encoded := d.Encode()
+	if encoded == "" {
+		t.Fatal("expected non-empty encoding")
 	}
 }
+
+func TestDisclosure_Digest_SHA256(t *testing.T) {
+	d := Disclosure{salt: "test-salt", claimName: "claim", value: "value"}
+	digest, err := d.Digest(sha256.New())
+	if err != nil {
+		t.Fatalf("Digest: %v", err)
+	}
+	if len(digest) != 43 {
+		t.Errorf("expected SHA-256 digest length 43, got %d", len(digest))
+	}
+}
+
+func TestDisclosure_Digest_SHA512(t *testing.T) {
+	d := Disclosure{salt: "test-salt", claimName: "claim", value: "value"}
+	digest, err := d.Digest(sha512.New())
+	if err != nil {
+		t.Fatalf("Digest: %v", err)
+	}
+	if len(digest) != 86 {
+		t.Errorf("expected SHA-512 digest length 86, got %d", len(digest))
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Builder — simple SD
+// ---------------------------------------------------------------------------
+
+func TestBuilder_SimpleSD(t *testing.T) {
+	key, sig := mustIssuerSigner(t)
+
+	sdJWT, err := Signed(sig).Claims(
+		map[string]any{
+			"iss":  "https://issuer.example.com",
+			"name": SD("John Doe"),
+		},
+	).Token()
+	if err != nil {
+		t.Fatalf("Token: %v", err)
+	}
+
+	disclosures := sdJWT.Disclosures()
+	if len(disclosures) != 1 {
+		t.Fatalf("expected 1 disclosure, got %d", len(disclosures))
+	}
+	if disclosures[0].ClaimName() != "name" {
+		t.Errorf("expected claim name 'name', got %q", disclosures[0].ClaimName())
+	}
+	if disclosures[0].Value() != "John Doe" {
+		t.Errorf("expected value 'John Doe', got %v", disclosures[0].Value())
+	}
+
+	var claims map[string]any
+	if err := sdJWT.Claims(key.Public(), &claims); err != nil {
+		t.Fatalf("Claims: %v", err)
+	}
+	if claims["name"] != "John Doe" {
+		t.Errorf("expected name 'John Doe', got %v", claims["name"])
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Builder — Serialize returns only a string
+// ---------------------------------------------------------------------------
 
 func TestBuilder_Serialize(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatalf("failed to generate key: %v", err)
-	}
+	_, sig := mustIssuerSigner(t)
 
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.PS256, Key: key}, nil)
-	if err != nil {
-		t.Fatalf("failed to create signer: %v", err)
-	}
-
-	disclosures := []Disclosure{
-		NewDisclosure("value1", &DisclosureOptions{ClaimName: "claim1"}),
-		NewDisclosure("value2", &DisclosureOptions{ClaimName: "claim2"}),
-	}
-
-	claims := map[string]any{
-		"iss": "https://issuer.example.com",
-		"sub": "1234567890",
-		"exp": time.Now().Add(time.Hour).Unix(),
-		"_sd": []any{
-			disclosures[0].MustHash(sha256.New()),
-			disclosures[1].MustHash(sha256.New()),
+	serialized, err := Signed(sig).Claims(
+		map[string]any{
+			"iss":  "https://issuer.example.com",
+			"name": SD("John Doe"),
 		},
-		"_sd_alg": "sha-256",
-	}
-
-	serialized, err := Signed(signer).Disclosures(disclosures).Claims(claims).Serialize()
+	).Serialize()
 	if err != nil {
-		t.Fatalf("failed to serialize: %v", err)
-	}
-	if serialized == "" {
-		t.Error("expected non-empty serialized string")
+		t.Fatalf("Serialize: %v", err)
 	}
 	if !strings.Contains(serialized, "~") {
-		t.Error("expected serialized string to contain tilde separator")
+		t.Error("serialized SD-JWT must contain '~'")
 	}
 }
 
-func TestBuilder_Token(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatalf("failed to generate key: %v", err)
-	}
+// ---------------------------------------------------------------------------
+// Builder — multiple claims sources
+// ---------------------------------------------------------------------------
 
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.PS256, Key: key}, nil)
-	if err != nil {
-		t.Fatalf("failed to create signer: %v", err)
-	}
+func TestBuilder_MultipleClaimsSources(t *testing.T) {
+	key, sig := mustIssuerSigner(t)
 
-	disclosures := []Disclosure{
-		NewDisclosure("value1", &DisclosureOptions{ClaimName: "claim1"}),
-		NewDisclosure("value2", &DisclosureOptions{ClaimName: "claim2"}),
-	}
-
-	claims := map[string]any{
-		"iss": "https://issuer.example.com",
-		"sub": "1234567890",
-		"exp": time.Now().Add(time.Hour).Unix(),
-		"_sd": []any{
-			disclosures[0].MustHash(sha256.New()),
-			disclosures[1].MustHash(sha256.New()),
+	sdJWT, err := Signed(sig).Claims(
+		jwt.Claims{Issuer: "https://issuer.example.com", Subject: "sub-1"},
+		map[string]any{
+			"name":  SD("Alice"),
+			"email": SD("alice@example.com"),
 		},
-		"_sd_alg": "sha-256",
+	).Token()
+	if err != nil {
+		t.Fatalf("Token: %v", err)
 	}
 
-	sdJWT, err := Signed(signer).Disclosures(disclosures).Claims(claims).Token()
-	if err != nil {
-		t.Fatalf("failed to create token: %v", err)
+	if len(sdJWT.Disclosures()) != 2 {
+		t.Fatalf("expected 2 disclosures, got %d", len(sdJWT.Disclosures()))
 	}
-	if sdJWT == nil {
-		t.Fatal("expected non-nil SDJWT")
+
+	var claims map[string]any
+	if err := sdJWT.Claims(key.Public(), &claims); err != nil {
+		t.Fatalf("Claims: %v", err)
 	}
-	if len(sdJWT.Disclosures) != 2 {
-		t.Errorf("expected 2 disclosures, got %d", len(sdJWT.Disclosures))
+	if claims["iss"] != "https://issuer.example.com" {
+		t.Errorf("unexpected iss: %v", claims["iss"])
+	}
+	if claims["name"] != "Alice" {
+		t.Errorf("unexpected name: %v", claims["name"])
+	}
+	if claims["email"] != "alice@example.com" {
+		t.Errorf("unexpected email: %v", claims["email"])
 	}
 }
 
-func TestParseSigned(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatalf("failed to generate key: %v", err)
-	}
+// ---------------------------------------------------------------------------
+// Builder — array SD
+// ---------------------------------------------------------------------------
 
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.PS256, Key: key}, nil)
-	if err != nil {
-		t.Fatalf("failed to create signer: %v", err)
-	}
+func TestBuilder_ArraySD(t *testing.T) {
+	key, sig := mustIssuerSigner(t)
 
-	disclosures := []Disclosure{
-		NewDisclosure("value1", &DisclosureOptions{ClaimName: "claim1"}),
-		NewDisclosure("value2", &DisclosureOptions{ClaimName: "claim2"}),
-	}
-
-	claims := map[string]any{
-		"iss": "https://issuer.example.com",
-		"sub": "1234567890",
-		"exp": time.Now().Add(time.Hour).Unix(),
-		"_sd": []any{
-			disclosures[0].MustHash(sha256.New()),
-			disclosures[1].MustHash(sha256.New()),
+	sdJWT, err := Signed(sig).Claims(
+		map[string]any{
+			"iss":           "https://issuer.example.com",
+			"nationalities": []any{"US", SD("FR"), "DE"},
 		},
-		"_sd_alg": "sha-256",
+	).Token()
+	if err != nil {
+		t.Fatalf("Token: %v", err)
 	}
 
-	serialized, err := Signed(signer).Disclosures(disclosures).Claims(claims).Serialize()
-	if err != nil {
-		t.Fatalf("failed to serialize: %v", err)
+	disclosures := sdJWT.Disclosures()
+	if len(disclosures) != 1 {
+		t.Fatalf("expected 1 disclosure, got %d", len(disclosures))
+	}
+	if disclosures[0].ClaimName() != "" {
+		t.Errorf("array element disclosure must have empty claim name, got %q", disclosures[0].ClaimName())
 	}
 
-	parsed, err := ParseSigned(serialized, []jose.SignatureAlgorithm{jose.PS256}, nil)
-	if err != nil {
-		t.Fatalf("failed to parse: %v", err)
+	var claims map[string]any
+	if err := sdJWT.Claims(key.Public(), &claims); err != nil {
+		t.Fatalf("Claims: %v", err)
 	}
-	if parsed == nil {
-		t.Fatal("expected non-nil parsed SDJWT")
+
+	nats, ok := claims["nationalities"].([]any)
+	if !ok {
+		t.Fatal("nationalities is not []any")
 	}
-	if len(parsed.Disclosures) != 2 {
-		t.Errorf("expected 2 disclosures, got %d", len(parsed.Disclosures))
+	if len(nats) != 3 {
+		t.Fatalf("expected 3 nationalities, got %d", len(nats))
+	}
+	if nats[0] != "US" || nats[1] != "FR" || nats[2] != "DE" {
+		t.Errorf("unexpected nationalities: %v", nats)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Builder — nested SD (sub-claim SD within a non-SD parent)
+// ---------------------------------------------------------------------------
+
+func TestBuilder_NestedSD(t *testing.T) {
+	key, sig := mustIssuerSigner(t)
+
+	sdJWT, err := Signed(sig).Claims(
+		map[string]any{
+			"iss": "https://issuer.example.com",
+			"address": map[string]any{
+				"street": SD("123 Main St"),
+				"city":   "Anytown",
+			},
+		},
+	).Token()
+	if err != nil {
+		t.Fatalf("Token: %v", err)
+	}
+
+	disclosures := sdJWT.Disclosures()
+	if len(disclosures) != 1 {
+		t.Fatalf("expected 1 disclosure for nested SD, got %d", len(disclosures))
+	}
+	if disclosures[0].ClaimName() != "street" {
+		t.Errorf("expected claim name 'street', got %q", disclosures[0].ClaimName())
+	}
+
+	var claims map[string]any
+	if err := sdJWT.Claims(key.Public(), &claims); err != nil {
+		t.Fatalf("Claims: %v", err)
+	}
+
+	addr, ok := claims["address"].(map[string]any)
+	if !ok {
+		t.Fatal("address is not a map")
+	}
+	if addr["street"] != "123 Main St" {
+		t.Errorf("unexpected street: %v", addr["street"])
+	}
+	if addr["city"] != "Anytown" {
+		t.Errorf("unexpected city: %v", addr["city"])
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Builder — fully SD outer claim containing nested SD inner claims
+// ---------------------------------------------------------------------------
+
+func TestBuilder_FullySDNestedSD(t *testing.T) {
+	key, sig := mustIssuerSigner(t)
+
+	sdJWT, err := Signed(sig).Claims(
+		map[string]any{
+			"iss": "https://issuer.example.com",
+			"address": SD(map[string]any{
+				"street": SD("123 Main St"),
+				"city":   "Anytown",
+			}),
+		},
+	).Token()
+	if err != nil {
+		t.Fatalf("Token: %v", err)
+	}
+
+	// 2 disclosures: address + street.
+	if len(sdJWT.Disclosures()) != 2 {
+		t.Fatalf("expected 2 disclosures, got %d", len(sdJWT.Disclosures()))
+	}
+
+	var claims map[string]any
+	if err := sdJWT.Claims(key.Public(), &claims); err != nil {
+		t.Fatalf("Claims: %v", err)
+	}
+
+	addr, ok := claims["address"].(map[string]any)
+	if !ok {
+		t.Fatal("address is not a map")
+	}
+	if addr["street"] != "123 Main St" {
+		t.Errorf("unexpected street: %v", addr["street"])
+	}
+	if addr["city"] != "Anytown" {
+		t.Errorf("unexpected city: %v", addr["city"])
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Builder — _sd_alg is set and correct
+// ---------------------------------------------------------------------------
+
+func TestBuilder_SDAlgInJWT(t *testing.T) {
+	_, sig := mustIssuerSigner(t)
+
+	serialized, err := Signed(sig).Hash(sha512.New()).Claims(
+		map[string]any{"x": SD("y")},
+	).Serialize()
+	if err != nil {
+		t.Fatalf("Serialize: %v", err)
+	}
+
+	sdJWT, err := ParseSigned(serialized, []jose.SignatureAlgorithm{jose.PS256})
+	if err != nil {
+		t.Fatalf("ParseSigned: %v", err)
+	}
+
+	var rawClaims map[string]any
+	if err := sdJWT.IssuerJWT().UnsafeClaimsWithoutVerification(&rawClaims); err != nil {
+		t.Fatalf("UnsafeClaimsWithoutVerification: %v", err)
+	}
+	if rawClaims["_sd_alg"] != "sha-512" {
+		t.Errorf("expected _sd_alg 'sha-512', got %v", rawClaims["_sd_alg"])
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Builder — decoys
+// ---------------------------------------------------------------------------
+
+func TestBuilder_Decoys(t *testing.T) {
+	key, sig := mustIssuerSigner(t)
+
+	serialized, err := Signed(sig).Decoys(3).Claims(
+		map[string]any{
+			"iss":  "https://issuer.example.com",
+			"name": SD("Bob"),
+		},
+	).Serialize()
+	if err != nil {
+		t.Fatalf("Serialize: %v", err)
+	}
+
+	sdJWT, err := ParseSigned(serialized, []jose.SignatureAlgorithm{jose.PS256})
+	if err != nil {
+		t.Fatalf("ParseSigned: %v", err)
+	}
+
+	// Only 1 real disclosure is present in the serialized form.
+	if len(sdJWT.Disclosures()) != 1 {
+		t.Fatalf("expected 1 disclosure, got %d", len(sdJWT.Disclosures()))
+	}
+
+	var claims map[string]any
+	if err := sdJWT.Claims(key.Public(), &claims); err != nil {
+		t.Fatalf("Claims: %v", err)
+	}
+	if claims["name"] != "Bob" {
+		t.Errorf("expected name 'Bob', got %v", claims["name"])
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Builder — deterministic salt (for testing)
+// ---------------------------------------------------------------------------
+
+func TestBuilder_DeterministicSalt(t *testing.T) {
+	_, sig := mustIssuerSigner(t)
+
+	counter := 0
+	salts := []string{"salt-a", "salt-b"}
+	saltFunc := func() (string, error) {
+		s := salts[counter%len(salts)]
+		counter++
+		return s, nil
+	}
+
+	sdJWT, err := Signed(sig).SaltFunc(saltFunc).Claims(
+		map[string]any{"a": SD("1"), "b": SD("2")},
+	).Token()
+	if err != nil {
+		t.Fatalf("Token: %v", err)
+	}
+
+	for _, d := range sdJWT.Disclosures() {
+		if d.Salt() != "salt-a" && d.Salt() != "salt-b" {
+			t.Errorf("unexpected salt: %s", d.Salt())
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// ParseSigned
+// ---------------------------------------------------------------------------
 
 func TestParseSigned_InvalidInput(t *testing.T) {
-	tests := []struct {
-		name        string
-		input       string
-		expectedErr string
+	cases := []struct {
+		input string
+		msg   string
 	}{
-		{
-			name:        "empty string",
-			input:       "",
-			expectedErr: "invalid SD-JWT",
-		},
-		{
-			name:        "no tilde separator",
-			input:       "invalid.jwt.token",
-			expectedErr: "invalid SD-JWT",
-		},
-		{
-			name:        "invalid JWT",
-			input:       "invalid~disclosure~",
-			expectedErr: "failed to parse issuer JWT",
-		},
+		{"", "invalid SD-JWT"},
+		{"no.tilde.here", "invalid SD-JWT"},
+		{"bad~disclosure~", "failed to parse issuer JWT"},
+	}
+	for _, tc := range cases {
+		_, err := ParseSigned(tc.input, []jose.SignatureAlgorithm{jose.PS256})
+		if err == nil {
+			t.Errorf("expected error for input %q, got nil", tc.input)
+			continue
+		}
+		if !strings.Contains(err.Error(), tc.msg) {
+			t.Errorf("expected error containing %q, got: %v", tc.msg, err)
+		}
+	}
+}
+
+func TestParseSigned_WithKeyBindingJWT(t *testing.T) {
+	issuerKey, issuerSig := mustIssuerSigner(t)
+	_, holderSig := mustHolderSigner(t)
+
+	serialized, err := Signed(issuerSig).Claims(
+		map[string]any{"iss": "https://issuer.example.com", "name": SD("Alice")},
+	).Serialize()
+	if err != nil {
+		t.Fatalf("Serialize: %v", err)
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err := ParseSigned(tt.input, []jose.SignatureAlgorithm{jose.PS256}, nil)
-			if err == nil {
-				t.Error("expected error, got nil")
-				return
+	sdJWT, err := ParseSigned(serialized, []jose.SignatureAlgorithm{jose.PS256})
+	if err != nil {
+		t.Fatalf("ParseSigned: %v", err)
+	}
+
+	sdHash, err := sdJWT.Hash(sdJWT.Disclosures())
+	if err != nil {
+		t.Fatalf("Hash: %v", err)
+	}
+
+	kbJWT, err := jwt.Signed(holderSig).Claims(map[string]any{
+		"nonce":   "nonce-1",
+		"aud":     "https://verifier.example.com",
+		"iat":     time.Now().Unix(),
+		"sd_hash": sdHash,
+	}).Serialize()
+	if err != nil {
+		t.Fatalf("create KB-JWT: %v", err)
+	}
+
+	presentation, err := sdJWT.Serialize(sdJWT.Disclosures(), kbJWT)
+	if err != nil {
+		t.Fatalf("Present: %v", err)
+	}
+
+	parsed, err := ParseSigned(presentation, []jose.SignatureAlgorithm{jose.PS256, jose.RS256})
+	if err != nil {
+		t.Fatalf("ParseSigned presentation: %v", err)
+	}
+	if parsed.KeyBindingJWT() == nil {
+		t.Error("expected non-nil key binding JWT")
+	}
+
+	var claims map[string]any
+	if err := parsed.Claims(issuerKey.Public(), &claims); err != nil {
+		t.Fatalf("Claims: %v", err)
+	}
+	if claims["name"] != "Alice" {
+		t.Errorf("expected name 'Alice', got %v", claims["name"])
+	}
+}
+
+// ---------------------------------------------------------------------------
+// SDJWT.Hash
+// ---------------------------------------------------------------------------
+
+func TestSDJWT_Hash(t *testing.T) {
+	_, sig := mustIssuerSigner(t)
+
+	serialized, err := Signed(sig).Claims(
+		map[string]any{"iss": "https://issuer.example.com"},
+	).Serialize()
+	if err != nil {
+		t.Fatalf("Serialize: %v", err)
+	}
+
+	sdJWT, err := ParseSigned(serialized, []jose.SignatureAlgorithm{jose.PS256})
+	if err != nil {
+		t.Fatalf("ParseSigned: %v", err)
+	}
+
+	// No disclosures in this JWT, so hash covers just issuerJWT~.
+	h, err := sdJWT.Hash(nil)
+	if err != nil {
+		t.Fatalf("Hash: %v", err)
+	}
+	if h == "" {
+		t.Error("expected non-empty hash")
+	}
+	// Deterministic with the same disclosure set.
+	h2, _ := sdJWT.Hash(nil)
+	if h != h2 {
+		t.Error("Hash() is not deterministic")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// SDJWT.DisclosureByName / DisclosuresByNames
+// ---------------------------------------------------------------------------
+
+func TestSDJWT_DisclosureLookup(t *testing.T) {
+	_, sig := mustIssuerSigner(t)
+
+	serialized, err := Signed(sig).Claims(
+		map[string]any{
+			"name":  SD("Alice"),
+			"email": SD("alice@example.com"),
+			"phone": SD("+1111111111"),
+		},
+	).Serialize()
+	if err != nil {
+		t.Fatalf("Serialize: %v", err)
+	}
+
+	sdJWT, err := ParseSigned(serialized, []jose.SignatureAlgorithm{jose.PS256})
+	if err != nil {
+		t.Fatalf("ParseSigned: %v", err)
+	}
+
+	d, ok := sdJWT.DisclosureByName("name")
+	if !ok {
+		t.Fatal("DisclosureByName('name') returned false")
+	}
+	if d.Value() != "Alice" {
+		t.Errorf("expected value 'Alice', got %v", d.Value())
+	}
+
+	if _, ok := sdJWT.DisclosureByName("nonexistent"); ok {
+		t.Error("expected false for unknown name")
+	}
+
+	selected := sdJWT.DisclosuresByNames("name", "phone")
+	if len(selected) != 2 {
+		t.Errorf("expected 2 disclosures, got %d", len(selected))
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Selective presentation
+// ---------------------------------------------------------------------------
+
+func TestSDJWT_SelectivePresentation(t *testing.T) {
+	issuerKey, issuerSig := mustIssuerSigner(t)
+
+	serialized, err := Signed(issuerSig).Claims(
+		jwt.Claims{
+			Issuer:  "https://issuer.example.com",
+			Subject: "user-1",
+			Expiry:  jwt.NewNumericDate(time.Now().Add(time.Hour)),
+		},
+		map[string]any{
+			"name":  SD("Alice"),
+			"email": SD("alice@example.com"),
+			"phone": SD("+1111111111"),
+		},
+	).Serialize()
+	if err != nil {
+		t.Fatalf("Serialize: %v", err)
+	}
+
+	// Holder receives and presents only name + email.
+	sdJWT, err := ParseSigned(serialized, []jose.SignatureAlgorithm{jose.PS256})
+	if err != nil {
+		t.Fatalf("ParseSigned: %v", err)
+	}
+
+	selected := sdJWT.DisclosuresByNames("name", "email")
+	presentation, err := sdJWT.Serialize(selected, "")
+	if err != nil {
+		t.Fatalf("Present: %v", err)
+	}
+
+	// Verifier receives.
+	verSDJWT, err := ParseSigned(presentation, []jose.SignatureAlgorithm{jose.PS256})
+	if err != nil {
+		t.Fatalf("ParseSigned presentation: %v", err)
+	}
+	if len(verSDJWT.Disclosures()) != 2 {
+		t.Fatalf("expected 2 disclosures in presentation, got %d", len(verSDJWT.Disclosures()))
+	}
+
+	var claims map[string]any
+	if err := verSDJWT.Claims(issuerKey.Public(), &claims); err != nil {
+		t.Fatalf("Claims: %v", err)
+	}
+	if claims["name"] != "Alice" {
+		t.Errorf("expected name 'Alice', got %v", claims["name"])
+	}
+	if claims["email"] != "alice@example.com" {
+		t.Errorf("expected email 'alice@example.com', got %v", claims["email"])
+	}
+	if claims["phone"] != nil {
+		t.Errorf("phone should not be present, got %v", claims["phone"])
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Hash algorithm selection
+// ---------------------------------------------------------------------------
+
+func TestHashAlgorithmSelection(t *testing.T) {
+	cases := []struct {
+		h    hash.Hash
+		name string
+	}{
+		{sha256.New(), "sha-256"},
+		{sha512.New384(), "sha-384"},
+		{sha512.New(), "sha-512"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			key, sig := mustIssuerSigner(t)
+
+			serialized, err := Signed(sig).Hash(tc.h).Claims(
+				map[string]any{"claim": SD("value")},
+			).Serialize()
+			if err != nil {
+				t.Fatalf("Serialize: %v", err)
 			}
-			if !strings.Contains(err.Error(), tt.expectedErr) {
-				t.Errorf("expected error containing %s, got %s", tt.expectedErr, err.Error())
+
+			sdJWT, err := ParseSigned(serialized, []jose.SignatureAlgorithm{jose.PS256})
+			if err != nil {
+				t.Fatalf("ParseSigned: %v", err)
+			}
+
+			var rawClaims map[string]any
+			if err := sdJWT.IssuerJWT().UnsafeClaimsWithoutVerification(&rawClaims); err != nil {
+				t.Fatalf("UnsafeClaimsWithoutVerification: %v", err)
+			}
+			if rawClaims["_sd_alg"] != tc.name {
+				t.Errorf("expected _sd_alg %q, got %v", tc.name, rawClaims["_sd_alg"])
+			}
+
+			var claims map[string]any
+			if err := sdJWT.Claims(key.Public(), &claims); err != nil {
+				t.Fatalf("Claims: %v", err)
+			}
+			if claims["claim"] != "value" {
+				t.Errorf("unexpected claim value: %v", claims["claim"])
 			}
 		})
 	}
 }
 
-func TestParseSigned_WithKeyBinding(t *testing.T) {
-	issuerKey, err := rsa.GenerateKey(rand.Reader, 2048)
+// ---------------------------------------------------------------------------
+// UnsafeClaims
+// ---------------------------------------------------------------------------
+
+func TestSDJWT_UnsafeClaims(t *testing.T) {
+	_, sig := mustIssuerSigner(t)
+
+	serialized, err := Signed(sig).Claims(
+		map[string]any{"iss": "https://issuer.example.com", "name": SD("Bob")},
+	).Serialize()
 	if err != nil {
-		t.Fatalf("failed to generate issuer key: %v", err)
+		t.Fatalf("Serialize: %v", err)
 	}
 
-	holderKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	sdJWT, err := ParseSigned(serialized, []jose.SignatureAlgorithm{jose.PS256})
 	if err != nil {
-		t.Fatalf("failed to generate holder key: %v", err)
+		t.Fatalf("ParseSigned: %v", err)
 	}
 
-	issuerSigner, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.PS256, Key: issuerKey}, nil)
-	if err != nil {
-		t.Fatalf("failed to create issuer signer: %v", err)
+	var claims map[string]any
+	if err := sdJWT.UnsafeClaims(&claims); err != nil {
+		t.Fatalf("UnsafeClaims: %v", err)
 	}
-
-	holderSigner, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: holderKey}, nil)
-	if err != nil {
-		t.Fatalf("failed to create holder signer: %v", err)
-	}
-
-	disclosures := []Disclosure{
-		NewDisclosure("value1", &DisclosureOptions{ClaimName: "claim1"}),
-	}
-
-	claims := map[string]any{
-		"iss": "https://issuer.example.com",
-		"sub": "1234567890",
-		"exp": time.Now().Add(time.Hour).Unix(),
-		"_sd": []any{
-			disclosures[0].MustHash(sha256.New()),
-		},
-		"_sd_alg": "sha-256",
-	}
-
-	keyBindingClaims := map[string]any{
-		"nonce": "1234567890",
-		"aud":   "https://verifier.example.com",
-		"iat":   time.Now().Unix(),
-	}
-
-	keyBindingJWT, err := jwt.Signed(holderSigner).Claims(keyBindingClaims).Serialize()
-	if err != nil {
-		t.Fatalf("failed to create key binding JWT: %v", err)
-	}
-
-	serialized, err := Signed(issuerSigner).Disclosures(disclosures).Claims(claims).Serialize()
-	if err != nil {
-		t.Fatalf("failed to serialize: %v", err)
-	}
-
-	// Add key binding JWT to the serialized string.
-	serialized += keyBindingJWT
-
-	parsed, err := ParseSigned(serialized, []jose.SignatureAlgorithm{jose.PS256}, []jose.SignatureAlgorithm{jose.RS256})
-	if err != nil {
-		t.Fatalf("failed to parse: %v", err)
-	}
-	if parsed == nil {
-		t.Fatal("expected non-nil parsed SDJWT")
-	}
-	if parsed.KeyBindingJWT == nil {
-		t.Error("expected non-nil key binding JWT")
+	if claims["name"] != "Bob" {
+		t.Errorf("expected name 'Bob', got %v", claims["name"])
 	}
 }
 
-func TestSDJWT_Serialize(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+// ---------------------------------------------------------------------------
+// Token()
+// ---------------------------------------------------------------------------
+
+func TestBuilder_Token(t *testing.T) {
+	key, sig := mustIssuerSigner(t)
+
+	sdJWT, err := Signed(sig).Claims(
+		map[string]any{"iss": "https://issuer.example.com", "name": SD("Carol")},
+	).Token()
 	if err != nil {
-		t.Fatalf("failed to generate key: %v", err)
-	}
-
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.PS256, Key: key}, nil)
-	if err != nil {
-		t.Fatalf("failed to create signer: %v", err)
-	}
-
-	disclosures := []Disclosure{
-		NewDisclosure("value1", &DisclosureOptions{ClaimName: "claim1"}),
-		NewDisclosure("value2", &DisclosureOptions{ClaimName: "claim2"}),
-	}
-
-	claims := map[string]any{
-		"iss": "https://issuer.example.com",
-		"sub": "1234567890",
-		"exp": time.Now().Add(time.Hour).Unix(),
-		"_sd": []any{
-			disclosures[0].MustHash(sha256.New()),
-			disclosures[1].MustHash(sha256.New()),
-		},
-		"_sd_alg": "sha-256",
-	}
-
-	sdJWT, err := Signed(signer).Disclosures(disclosures).Claims(claims).Token()
-	if err != nil {
-		t.Fatalf("failed to create token: %v", err)
-	}
-
-	// Serialize with only first disclosure
-	selectedDisclosures := []Disclosure{disclosures[0]}
-	serialized, err := sdJWT.Serialize(selectedDisclosures, "")
-	if err != nil {
-		t.Fatalf("failed to serialize: %v", err)
-	}
-	if serialized == "" {
-		t.Error("expected non-empty serialized string")
-	}
-	if !strings.Contains(serialized, "~") {
-		t.Error("expected serialized string to contain tilde separator")
-	}
-}
-
-func TestSDJWT_Hash(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatalf("failed to generate key: %v", err)
-	}
-
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.PS256, Key: key}, nil)
-	if err != nil {
-		t.Fatalf("failed to create signer: %v", err)
-	}
-
-	claims := map[string]any{
-		"iss": "https://issuer.example.com",
-		"sub": "1234567890",
-		"exp": time.Now().Add(time.Hour).Unix(),
-	}
-
-	sdJWT, err := Signed(signer).Claims(claims).Token()
-	if err != nil {
-		t.Fatalf("failed to create token: %v", err)
-	}
-
-	hash, err := sdJWT.Hash()
-	if err != nil {
-		t.Fatalf("failed to hash: %v", err)
-	}
-	if hash == "" {
-		t.Error("expected non-empty hash")
-	}
-}
-
-func TestSDJWT_Claims(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatalf("failed to generate key: %v", err)
-	}
-
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.PS256, Key: key}, nil)
-	if err != nil {
-		t.Fatalf("failed to create signer: %v", err)
-	}
-
-	disclosures := []Disclosure{
-		NewDisclosure("John Doe", &DisclosureOptions{ClaimName: "name"}),
-		NewDisclosure("john@example.com", &DisclosureOptions{ClaimName: "email"}),
-	}
-
-	claims := map[string]any{
-		"iss": "https://issuer.example.com",
-		"sub": "1234567890",
-		"exp": time.Now().Add(time.Hour).Unix(),
-		"_sd": []any{
-			disclosures[0].MustHash(sha256.New()),
-			disclosures[1].MustHash(sha256.New()),
-		},
-		"_sd_alg": "sha-256",
-	}
-
-	sdJWT, err := Signed(signer).Disclosures(disclosures).Claims(claims).Token()
-	if err != nil {
-		t.Fatalf("failed to create token: %v", err)
-	}
-
-	var resolvedClaims map[string]any
-	err = sdJWT.Claims(key.Public(), &resolvedClaims)
-	if err != nil {
-		t.Fatalf("failed to resolve claims: %v", err)
-	}
-
-	if resolvedClaims["name"] != "John Doe" {
-		t.Errorf("expected name 'John Doe', got %v", resolvedClaims["name"])
-	}
-	if resolvedClaims["email"] != "john@example.com" {
-		t.Errorf("expected email 'john@example.com', got %v", resolvedClaims["email"])
-	}
-	if resolvedClaims["iss"] != "https://issuer.example.com" {
-		t.Errorf("expected iss 'https://issuer.example.com', got %v", resolvedClaims["iss"])
-	}
-	if resolvedClaims["sub"] != "1234567890" {
-		t.Errorf("expected sub '1234567890', got %v", resolvedClaims["sub"])
-	}
-}
-
-func TestSDJWT_Claims_WithNestedDisclosures(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatalf("failed to generate key: %v", err)
-	}
-
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.PS256, Key: key}, nil)
-	if err != nil {
-		t.Fatalf("failed to create signer: %v", err)
-	}
-
-	streetDisclosure := NewDisclosure("123 Main St", &DisclosureOptions{ClaimName: "street"})
-	zipDisclosure := NewDisclosure("12345", &DisclosureOptions{ClaimName: "zip"})
-
-	addressDisclosure := NewDisclosure(map[string]any{
-		"_sd": []any{
-			streetDisclosure.MustHash(sha256.New()),
-			zipDisclosure.MustHash(sha256.New()),
-		},
-		"city":  "Anytown",
-		"state": "CA",
-	}, &DisclosureOptions{ClaimName: "address"})
-
-	disclosures := []Disclosure{
-		NewDisclosure("John Doe", &DisclosureOptions{ClaimName: "name"}),
-		addressDisclosure,
-		streetDisclosure,
-		zipDisclosure,
-	}
-
-	claims := map[string]any{
-		"iss": "https://issuer.example.com",
-		"sub": "1234567890",
-		"_sd": []any{
-			disclosures[0].MustHash(sha256.New()),
-			disclosures[1].MustHash(sha256.New()),
-		},
-		"_sd_alg": "sha-256",
-	}
-
-	sdJWT, err := Signed(signer).Disclosures(disclosures).Claims(claims).Token()
-	if err != nil {
-		t.Fatalf("failed to create token: %v", err)
-	}
-
-	var resolvedClaims map[string]any
-	err = sdJWT.Claims(key.Public(), &resolvedClaims)
-	if err != nil {
-		t.Fatalf("failed to resolve claims: %v", err)
-	}
-
-	if resolvedClaims["name"] != "John Doe" {
-		t.Errorf("expected name 'John Doe', got %v", resolvedClaims["name"])
-	}
-
-	address, ok := resolvedClaims["address"].(map[string]any)
-	if !ok {
-		t.Fatal("expected address to be a map")
-	}
-	if address["street"] != "123 Main St" {
-		t.Errorf("expected street '123 Main St', got %v", address["street"])
-	}
-	if address["zip"] != "12345" {
-		t.Errorf("expected zip '12345', got %v", address["zip"])
-	}
-	if address["city"] != "Anytown" {
-		t.Errorf("expected city 'Anytown', got %v", address["city"])
-	}
-	if address["state"] != "CA" {
-		t.Errorf("expected state 'CA', got %v", address["state"])
-	}
-}
-
-func TestSDJWT_Claims_WithArrayDisclosures(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatalf("failed to generate key: %v", err)
-	}
-
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.PS256, Key: key}, nil)
-	if err != nil {
-		t.Fatalf("failed to create signer: %v", err)
-	}
-
-	frenchDisclosure := NewDisclosure("FR", nil)
-
-	disclosures := []Disclosure{
-		NewDisclosure("John Doe", &DisclosureOptions{ClaimName: "name"}),
-		frenchDisclosure,
-	}
-
-	claims := map[string]any{
-		"iss": "https://issuer.example.com",
-		"sub": "1234567890",
-		"_sd": []any{
-			disclosures[0].MustHash(sha256.New()),
-		},
-		"_sd_alg": "sha-256",
-		"nationalities": []any{
-			"US",
-			map[string]any{"...": frenchDisclosure.MustHash(sha256.New())},
-			"DE",
-		},
-	}
-
-	sdJWT, err := Signed(signer).Disclosures(disclosures).Claims(claims).Token()
-	if err != nil {
-		t.Fatalf("failed to create token: %v", err)
-	}
-
-	var resolvedClaims map[string]any
-	err = sdJWT.Claims(key.Public(), &resolvedClaims)
-	if err != nil {
-		t.Fatalf("failed to resolve claims: %v", err)
-	}
-
-	if resolvedClaims["name"] != "John Doe" {
-		t.Errorf("expected name 'John Doe', got %v", resolvedClaims["name"])
-	}
-
-	nationalities, ok := resolvedClaims["nationalities"].([]any)
-	if !ok {
-		t.Fatal("expected nationalities to be a slice")
-	}
-	if len(nationalities) != 3 {
-		t.Errorf("expected 3 nationalities, got %d", len(nationalities))
-	}
-	if nationalities[0] != "US" {
-		t.Errorf("expected first nationality 'US', got %v", nationalities[0])
-	}
-	if nationalities[1] != "FR" {
-		t.Errorf("expected second nationality 'FR', got %v", nationalities[1])
-	}
-	if nationalities[2] != "DE" {
-		t.Errorf("expected third nationality 'DE', got %v", nationalities[2])
-	}
-}
-
-func TestFullSDJWTWorkflow(t *testing.T) {
-	issuerKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatalf("failed to generate issuer key: %v", err)
-	}
-
-	issuerSigner, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.PS256, Key: issuerKey}, nil)
-	if err != nil {
-		t.Fatalf("failed to create issuer signer: %v", err)
-	}
-
-	disclosureName := NewDisclosure("John Doe", &DisclosureOptions{ClaimName: "name"})
-	disclosureEmail := NewDisclosure("john@example.com", &DisclosureOptions{ClaimName: "email"})
-	disclosurePhone := NewDisclosure("+1234567890", &DisclosureOptions{ClaimName: "phone"})
-
-	serialized, err := Signed(issuerSigner).Hash(sha256.New()).Disclosures([]Disclosure{
-		disclosureName,
-		disclosureEmail,
-		disclosurePhone,
-	}).Claims(map[string]any{
-		"iss": "https://issuer.example.com",
-		"sub": "1234567890",
-		"exp": time.Now().Add(time.Hour).Unix(),
-		"_sd": []any{
-			disclosureName.MustHash(sha256.New()),
-			disclosureEmail.MustHash(sha256.New()),
-			disclosurePhone.MustHash(sha256.New()),
-		},
-		"_sd_alg": "sha-256",
-	}).Serialize()
-
-	if err != nil {
-		t.Fatalf("failed to serialize: %v", err)
-	}
-	if serialized == "" {
-		t.Fatal("expected non-empty serialized string")
-	}
-
-	sdJWT, err := ParseSigned(serialized, []jose.SignatureAlgorithm{jose.PS256}, nil)
-	if err != nil {
-		t.Fatalf("failed to parse: %v", err)
+		t.Fatalf("Token: %v", err)
 	}
 	if sdJWT == nil {
 		t.Fatal("expected non-nil SDJWT")
 	}
-	if len(sdJWT.Disclosures) != 3 {
-		t.Errorf("expected 3 disclosures, got %d", len(sdJWT.Disclosures))
+	if len(sdJWT.Disclosures()) != 1 {
+		t.Fatalf("expected 1 disclosure, got %d", len(sdJWT.Disclosures()))
 	}
 
-	var resolvedClaims map[string]any
-	err = sdJWT.Claims(issuerKey.Public(), &resolvedClaims)
-	if err != nil {
-		t.Fatalf("failed to resolve claims: %v", err)
+	var claims map[string]any
+	if err := sdJWT.Claims(key.Public(), &claims); err != nil {
+		t.Fatalf("Claims: %v", err)
 	}
-
-	if resolvedClaims["name"] != "John Doe" {
-		t.Errorf("expected name 'John Doe', got %v", resolvedClaims["name"])
-	}
-	if resolvedClaims["email"] != "john@example.com" {
-		t.Errorf("expected email 'john@example.com', got %v", resolvedClaims["email"])
-	}
-	if resolvedClaims["phone"] != "+1234567890" {
-		t.Errorf("expected phone '+1234567890', got %v", resolvedClaims["phone"])
-	}
-	if resolvedClaims["iss"] != "https://issuer.example.com" {
-		t.Errorf("expected iss 'https://issuer.example.com', got %v", resolvedClaims["iss"])
-	}
-	if resolvedClaims["sub"] != "1234567890" {
-		t.Errorf("expected sub '1234567890', got %v", resolvedClaims["sub"])
-	}
-
-	selectedDisclosures := []Disclosure{disclosureName, disclosureEmail}
-	selectiveSerialized, err := sdJWT.Serialize(selectedDisclosures, "")
-	if err != nil {
-		t.Fatalf("failed to serialize selective disclosure: %v", err)
-	}
-	if selectiveSerialized == "" {
-		t.Fatal("expected non-empty selective serialized string")
-	}
-
-	selectiveSDJWT, err := ParseSigned(selectiveSerialized, []jose.SignatureAlgorithm{jose.PS256}, nil)
-	if err != nil {
-		t.Fatalf("failed to parse selective disclosure: %v", err)
-	}
-
-	var selectiveClaims map[string]any
-	err = selectiveSDJWT.Claims(issuerKey.Public(), &selectiveClaims)
-	if err != nil {
-		t.Fatalf("failed to resolve selective claims: %v", err)
-	}
-
-	if selectiveClaims["name"] != "John Doe" {
-		t.Errorf("expected name 'John Doe', got %v", selectiveClaims["name"])
-	}
-	if selectiveClaims["email"] != "john@example.com" {
-		t.Errorf("expected email 'john@example.com', got %v", selectiveClaims["email"])
-	}
-	if selectiveClaims["phone"] != nil {
-		t.Errorf("expected phone to be nil, got %v", selectiveClaims["phone"])
+	if claims["name"] != "Carol" {
+		t.Errorf("expected name 'Carol', got %v", claims["name"])
 	}
 }
 
-func TestHashAlgorithmSelection(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+// ---------------------------------------------------------------------------
+// Full end-to-end: issuer → holder → verifier
+// ---------------------------------------------------------------------------
+
+func TestFullEndToEnd(t *testing.T) {
+	issuerKey, issuerSig := mustIssuerSigner(t)
+	holderKey, holderSig := mustHolderSigner(t)
+
+	// Issuance.
+	serialized, err := Signed(issuerSig).Claims(
+		jwt.Claims{
+			Issuer:  "https://issuer.example.com",
+			Subject: "user-42",
+			Expiry:  jwt.NewNumericDate(time.Now().Add(time.Hour)),
+		},
+		map[string]any{
+			"name":  SD("John Doe"),
+			"email": SD("john@example.com"),
+			"address": map[string]any{
+				"street": SD("123 Main St"),
+				"city":   "Anytown",
+			},
+			"nationalities": []any{"US", SD("FR"), "DE"},
+			"cnf": map[string]any{
+				"jwk": jose.JSONWebKey{Key: holderKey.Public()},
+			},
+		},
+	).Serialize()
 	if err != nil {
-		t.Fatalf("failed to generate key: %v", err)
+		t.Fatalf("Issuance Serialize: %v", err)
 	}
 
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.PS256, Key: key}, nil)
+	// Holder: parse and verify all claims.
+	holderSDJWT, err := ParseSigned(serialized, []jose.SignatureAlgorithm{jose.PS256})
 	if err != nil {
-		t.Fatalf("failed to create signer: %v", err)
+		t.Fatalf("Holder ParseSigned: %v", err)
 	}
 
-	disclosure := NewDisclosure("test value", &DisclosureOptions{ClaimName: "test_claim"})
+	var holderClaims map[string]any
+	if err := holderSDJWT.Claims(issuerKey.Public(), &holderClaims); err != nil {
+		t.Fatalf("Holder Claims: %v", err)
+	}
 
-	tests := []struct {
-		name  string
-		hash  hash.Hash
-		sdAlg string
+	// Holder selects name + address and the French nationality.
+	selected := make([]Disclosure, 0)
+	for _, d := range holderSDJWT.Disclosures() {
+		switch d.ClaimName() {
+		case "name", "address", "street":
+			selected = append(selected, d)
+		case "": // array element — include FR
+			if fmt.Sprintf("%v", d.Value()) == "FR" {
+				selected = append(selected, d)
+			}
+		}
+	}
+
+	// Build key-binding JWT.
+	sdHash, err := holderSDJWT.Hash(selected)
+	if err != nil {
+		t.Fatalf("Hash: %v", err)
+	}
+	kbJWT, err := jwt.Signed(holderSig).Claims(map[string]any{
+		"nonce":   "nonce-abc",
+		"aud":     "https://verifier.example.com",
+		"iat":     time.Now().Unix(),
+		"sd_hash": sdHash,
+	}).Serialize()
+	if err != nil {
+		t.Fatalf("KB-JWT Serialize: %v", err)
+	}
+
+	presentation, err := holderSDJWT.Serialize(selected, kbJWT)
+	if err != nil {
+		t.Fatalf("Present: %v", err)
+	}
+
+	// Verifier.
+	verSDJWT, err := ParseSigned(presentation, []jose.SignatureAlgorithm{jose.PS256, jose.RS256})
+	if err != nil {
+		t.Fatalf("Verifier ParseSigned: %v", err)
+	}
+	if verSDJWT.KeyBindingJWT() == nil {
+		t.Fatal("expected key binding JWT")
+	}
+
+	var verClaims map[string]any
+	var cnfWrapper struct {
+		Cnf struct {
+			JWK jose.JSONWebKey `json:"jwk"`
+		} `json:"cnf"`
+	}
+	if err := verSDJWT.Claims(issuerKey.Public(), &verClaims, &cnfWrapper); err != nil {
+		t.Fatalf("Verifier Claims: %v", err)
+	}
+
+	if verClaims["name"] != "John Doe" {
+		t.Errorf("expected name 'John Doe', got %v", verClaims["name"])
+	}
+	if verClaims["email"] != nil {
+		t.Errorf("email should not be present, got %v", verClaims["email"])
+	}
+
+	addr, ok := verClaims["address"].(map[string]any)
+	if !ok {
+		t.Fatal("address is not a map")
+	}
+	if addr["street"] != "123 Main St" {
+		t.Errorf("expected street '123 Main St', got %v", addr["street"])
+	}
+	if addr["city"] != "Anytown" {
+		t.Errorf("expected city 'Anytown', got %v", addr["city"])
+	}
+
+	nats, ok := verClaims["nationalities"].([]any)
+	if !ok {
+		t.Fatal("nationalities is not []any")
+	}
+	found := false
+	for _, n := range nats {
+		if n == "FR" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("FR not found in nationalities: %v", nats)
+	}
+
+	// Verify KB-JWT with holder's public key.
+	var kbClaims map[string]any
+	if err := verSDJWT.KeyBindingJWT().Claims(cnfWrapper.Cnf.JWK.Public(), &kbClaims); err != nil {
+		t.Fatalf("KB-JWT Claims: %v", err)
+	}
+	if kbClaims["sd_hash"] != sdHash {
+		t.Errorf("sd_hash mismatch: expected %s, got %v", sdHash, kbClaims["sd_hash"])
+	}
+}
+
+// ---------------------------------------------------------------------------
+// No SD values → no _sd_alg set
+// ---------------------------------------------------------------------------
+
+func TestBuilder_NoSD_NoSDAlg(t *testing.T) {
+	key, sig := mustIssuerSigner(t)
+
+	sdJWT, err := Signed(sig).Claims(
+		map[string]any{"iss": "https://issuer.example.com", "sub": "123"},
+	).Token()
+	if err != nil {
+		t.Fatalf("Token: %v", err)
+	}
+	if len(sdJWT.Disclosures()) != 0 {
+		t.Errorf("expected 0 disclosures, got %d", len(sdJWT.Disclosures()))
+	}
+
+	var claims map[string]any
+	if err := sdJWT.Claims(key.Public(), &claims); err != nil {
+		t.Fatalf("Claims: %v", err)
+	}
+	if _, hasSDAlg := claims["_sd_alg"]; hasSDAlg {
+		t.Error("_sd_alg should not be present when there are no disclosures")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Disclosure encoding format — spec §5.2
+// The disclosure MUST be a base64url-encoded JSON array:
+//   - [salt, claimName, value]  for object claims  (3 elements)
+//   - [salt, value]             for array elements  (2 elements)
+// ---------------------------------------------------------------------------
+
+func TestDisclosure_Encode_SpecFormat_ObjectClaim(t *testing.T) {
+	d := Disclosure{salt: "test-salt", claimName: "name", value: "Alice"}
+	encoded := d.Encode()
+
+	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		t.Fatalf("Encode() output is not valid base64url: %v", err)
+	}
+	var arr []any
+	if err := json.Unmarshal(raw, &arr); err != nil {
+		t.Fatalf("base64url-decoded disclosure is not valid JSON: %v", err)
+	}
+	if len(arr) != 3 {
+		t.Fatalf("object-claim disclosure must have 3 elements, got %d: %v", len(arr), arr)
+	}
+	if arr[0] != "test-salt" {
+		t.Errorf("arr[0] (salt) = %v, want %q", arr[0], "test-salt")
+	}
+	if arr[1] != "name" {
+		t.Errorf("arr[1] (claimName) = %v, want %q", arr[1], "name")
+	}
+	if arr[2] != "Alice" {
+		t.Errorf("arr[2] (value) = %v, want %q", arr[2], "Alice")
+	}
+}
+
+func TestDisclosure_Encode_SpecFormat_ArrayElement(t *testing.T) {
+	d := Disclosure{salt: "test-salt", value: "FR"} // no claimName → array element
+	encoded := d.Encode()
+
+	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		t.Fatalf("Encode() output is not valid base64url: %v", err)
+	}
+	var arr []any
+	if err := json.Unmarshal(raw, &arr); err != nil {
+		t.Fatalf("base64url-decoded disclosure is not valid JSON: %v", err)
+	}
+	if len(arr) != 2 {
+		t.Fatalf("array-element disclosure must have 2 elements, got %d: %v", len(arr), arr)
+	}
+	if arr[0] != "test-salt" {
+		t.Errorf("arr[0] (salt) = %v, want %q", arr[0], "test-salt")
+	}
+	if arr[1] != "FR" {
+		t.Errorf("arr[1] (value) = %v, want %q", arr[1], "FR")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Digest computation — spec §5.1
+// The hash input MUST be the US-ASCII bytes of the base64url-encoded
+// disclosure string, not the raw JSON or decoded bytes.
+// ---------------------------------------------------------------------------
+
+func TestDisclosure_Digest_InputIsEncodedString(t *testing.T) {
+	d := Disclosure{salt: "test-salt", claimName: "name", value: "Alice"}
+	encoded := d.Encode()
+
+	// Manually compute expected digest: sha256 of the base64url-encoded string.
+	h := sha256.New()
+	h.Write([]byte(encoded)) // input MUST be the encoded string, not raw JSON
+	expected := base64.RawURLEncoding.EncodeToString(h.Sum(nil))
+
+	got, err := d.Digest(sha256.New())
+	if err != nil {
+		t.Fatalf("Digest: %v", err)
+	}
+	if got != expected {
+		t.Errorf("Digest() = %q\nwant      %q\n(digest must be sha256 of base64url string, not raw JSON)", got, expected)
+	}
+}
+
+func TestDisclosure_Digest_Idempotent(t *testing.T) {
+	d := Disclosure{salt: "test-salt", claimName: "claim", value: "value"}
+	h := sha256.New()
+
+	d1, err := d.Digest(h)
+	if err != nil {
+		t.Fatalf("first Digest: %v", err)
+	}
+	d2, err := d.Digest(h)
+	if err != nil {
+		t.Fatalf("second Digest: %v", err)
+	}
+	if d1 != d2 {
+		t.Errorf("Digest() is not idempotent: %q != %q", d1, d2)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Duplicate digest in _sd — spec §6.1 MUST reject
+// "the same digest value MUST NOT appear more than once"
+// ---------------------------------------------------------------------------
+
+func TestClaims_DuplicateDigestInSDArray_Rejected(t *testing.T) {
+	key, sig := mustIssuerSigner(t)
+
+	d := Disclosure{salt: "salt-dup", claimName: "name", value: "Alice"}
+	digest, err := d.Digest(sha256.New())
+	if err != nil {
+		t.Fatalf("Digest: %v", err)
+	}
+
+	// Craft an issuer JWT where the same digest appears twice in _sd.
+	issuerJWT, err := jwt.Signed(sig).Claims(map[string]any{
+		"_sd":     []any{digest, digest}, // duplicate!
+		"_sd_alg": "sha-256",
+	}).Serialize()
+	if err != nil {
+		t.Fatalf("build issuer JWT: %v", err)
+	}
+	crafted := issuerJWT + "~" + d.Encode() + "~"
+
+	parsed, err := ParseSigned(crafted, []jose.SignatureAlgorithm{jose.PS256})
+	if err != nil {
+		t.Fatalf("ParseSigned: %v", err)
+	}
+
+	var claims map[string]any
+	if err := parsed.Claims(key.Public(), &claims); err == nil {
+		t.Error("expected error when the same digest appears twice in _sd, got nil")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Claim name collision — spec §6.1 MUST reject
+// A disclosed claim name MUST NOT already exist at the same level.
+// ---------------------------------------------------------------------------
+
+func TestClaims_ClaimNameCollision_Rejected(t *testing.T) {
+	key, sig := mustIssuerSigner(t)
+
+	// Disclosure for "name": "Bob".
+	d := Disclosure{salt: "salt-col", claimName: "name", value: "Bob"}
+	digest, err := d.Digest(sha256.New())
+	if err != nil {
+		t.Fatalf("Digest: %v", err)
+	}
+
+	// Issuer JWT has "name": "Alice" as a plain claim AND the digest for "name": "Bob" in _sd.
+	issuerJWT, err := jwt.Signed(sig).Claims(map[string]any{
+		"name":    "Alice", // plain claim
+		"_sd":     []any{digest},
+		"_sd_alg": "sha-256",
+	}).Serialize()
+	if err != nil {
+		t.Fatalf("build issuer JWT: %v", err)
+	}
+	crafted := issuerJWT + "~" + d.Encode() + "~"
+
+	parsed, err := ParseSigned(crafted, []jose.SignatureAlgorithm{jose.PS256})
+	if err != nil {
+		t.Fatalf("ParseSigned: %v", err)
+	}
+
+	var claims map[string]any
+	if err := parsed.Claims(key.Public(), &claims); err == nil {
+		t.Error("expected error when disclosed claim name collides with existing plain claim, got nil")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Signature verification — wrong key MUST be rejected
+// ---------------------------------------------------------------------------
+
+func TestClaims_WrongKey_ReturnsError(t *testing.T) {
+	_, issuerSig := mustIssuerSigner(t)
+	wrongKey, _ := mustIssuerSigner(t)
+
+	sdJWT, err := Signed(issuerSig).Claims(
+		map[string]any{"sub": "user-1", "name": SD("Alice")},
+	).Token()
+	if err != nil {
+		t.Fatalf("Token: %v", err)
+	}
+
+	var claims map[string]any
+	if err := sdJWT.Claims(wrongKey.Public(), &claims); err == nil {
+		t.Error("expected error when verifying with wrong key, got nil")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// _sd_alg MUST appear only at the top level — spec §5.4
+// Nested objects that contain SD claims must NOT repeat _sd_alg.
+// ---------------------------------------------------------------------------
+
+func TestBuilder_SDAlg_OnlyAtTopLevel(t *testing.T) {
+	_, sig := mustIssuerSigner(t)
+
+	serialized, err := Signed(sig).Claims(
+		map[string]any{
+			"sub": "user-1",
+			"address": map[string]any{
+				"street": SD("123 Main St"),
+				"city":   "Anytown",
+			},
+		},
+	).Serialize()
+	if err != nil {
+		t.Fatalf("Serialize: %v", err)
+	}
+	sdJWT, err := ParseSigned(serialized, []jose.SignatureAlgorithm{jose.PS256})
+	if err != nil {
+		t.Fatalf("ParseSigned: %v", err)
+	}
+
+	var raw map[string]any
+	if err := sdJWT.IssuerJWT().UnsafeClaimsWithoutVerification(&raw); err != nil {
+		t.Fatalf("UnsafeClaimsWithoutVerification: %v", err)
+	}
+
+	if _, ok := raw["_sd_alg"]; !ok {
+		t.Error("_sd_alg must be present at the top level")
+	}
+
+	addr, ok := raw["address"].(map[string]any)
+	if !ok {
+		t.Fatalf("address not found or not a map in raw JWT")
+	}
+	if _, ok := addr["_sd_alg"]; ok {
+		t.Error("_sd_alg MUST NOT appear inside nested objects, only at the top level")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// No SD values → _sd MUST also be absent — spec §5.4
+// ---------------------------------------------------------------------------
+
+func TestBuilder_NoSD_NoSDArray(t *testing.T) {
+	_, sig := mustIssuerSigner(t)
+
+	serialized, err := Signed(sig).Claims(
+		map[string]any{"iss": "https://issuer.example.com", "sub": "123"},
+	).Serialize()
+	if err != nil {
+		t.Fatalf("Serialize: %v", err)
+	}
+	sdJWT, err := ParseSigned(serialized, []jose.SignatureAlgorithm{jose.PS256})
+	if err != nil {
+		t.Fatalf("ParseSigned: %v", err)
+	}
+
+	var raw map[string]any
+	if err := sdJWT.IssuerJWT().UnsafeClaimsWithoutVerification(&raw); err != nil {
+		t.Fatalf("UnsafeClaimsWithoutVerification: %v", err)
+	}
+	if _, ok := raw["_sd"]; ok {
+		t.Error("_sd MUST NOT be present in the JWT when there are no SD claims")
+	}
+	if _, ok := raw["_sd_alg"]; ok {
+		t.Error("_sd_alg MUST NOT be present in the JWT when there are no SD claims")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Presentation format — spec §5.5
+// Format without KB-JWT: <JWT>~<d1>~...~<dN>~   (trailing tilde, empty last segment)
+// Format with KB-JWT:    <JWT>~<d1>~...~<dN>~<KB-JWT>   (no trailing tilde)
+// ---------------------------------------------------------------------------
+
+func TestPresent_Format_NoKBJWT(t *testing.T) {
+	_, sig := mustIssuerSigner(t)
+
+	sdJWT, err := Signed(sig).Claims(
+		map[string]any{"a": SD("1"), "b": SD("2")},
+	).Token()
+	if err != nil {
+		t.Fatalf("Token: %v", err)
+	}
+
+	presentation, err := sdJWT.Serialize(sdJWT.Disclosures(), "")
+	if err != nil {
+		t.Fatalf("Present: %v", err)
+	}
+
+	if !strings.HasSuffix(presentation, "~") {
+		t.Errorf("presentation without KB-JWT must end with '~', got: ...%q", presentation[max(0, len(presentation)-20):])
+	}
+
+	parts := strings.Split(presentation, "~")
+	// [issuerJWT, d1, d2, ""] → 4 parts
+	if len(parts) != 4 {
+		t.Errorf("expected 4 tilde-separated parts (issuerJWT + 2 disclosures + empty), got %d", len(parts))
+	}
+	if parts[len(parts)-1] != "" {
+		t.Errorf("last segment after trailing '~' must be empty, got %q", parts[len(parts)-1])
+	}
+}
+
+func TestPresent_Format_WithKBJWT(t *testing.T) {
+	_, issuerSig := mustIssuerSigner(t)
+	_, holderSig := mustHolderSigner(t)
+
+	sdJWT, err := Signed(issuerSig).Claims(
+		map[string]any{"x": SD("y")},
+	).Token()
+	if err != nil {
+		t.Fatalf("Token: %v", err)
+	}
+
+	sdHash, err := sdJWT.Hash(sdJWT.Disclosures())
+	if err != nil {
+		t.Fatalf("Hash: %v", err)
+	}
+
+	kbJWT, err := jwt.Signed(holderSig).Claims(map[string]any{
+		"nonce": "n1", "aud": "https://verifier.example.com",
+		"iat": time.Now().Unix(), "sd_hash": sdHash,
+	}).Serialize()
+	if err != nil {
+		t.Fatalf("KB-JWT Serialize: %v", err)
+	}
+
+	presentation, err := sdJWT.Serialize(sdJWT.Disclosures(), kbJWT)
+	if err != nil {
+		t.Fatalf("Present: %v", err)
+	}
+
+	if strings.HasSuffix(presentation, "~") {
+		t.Error("presentation with KB-JWT must NOT end with '~'")
+	}
+
+	parts := strings.Split(presentation, "~")
+	// [issuerJWT, d1, kbJWT] → 3 parts
+	if len(parts) != 3 {
+		t.Errorf("expected 3 tilde-separated parts (issuerJWT + 1 disclosure + KB-JWT), got %d", len(parts))
+	}
+	if parts[len(parts)-1] != kbJWT {
+		t.Errorf("last part must be the KB-JWT\n got  %q\n want %q", parts[len(parts)-1], kbJWT)
+	}
+}
+
+func TestPresent_NoDisclosures(t *testing.T) {
+	_, sig := mustIssuerSigner(t)
+
+	sdJWT, err := Signed(sig).Claims(
+		map[string]any{"name": SD("Alice"), "email": SD("a@b.com")},
+	).Token()
+	if err != nil {
+		t.Fatalf("Token: %v", err)
+	}
+
+	// Present with no disclosures — holder reveals nothing.
+	presentation, err := sdJWT.Serialize(nil, "")
+	if err != nil {
+		t.Fatalf("Present(nil): %v", err)
+	}
+	// Must still have the trailing tilde: <issuerJWT>~
+	if !strings.HasSuffix(presentation, "~") {
+		t.Error("presentation with no disclosures must still end with '~'")
+	}
+	parts := strings.Split(presentation, "~")
+	if len(parts) != 2 || parts[1] != "" {
+		t.Errorf("expected '<issuerJWT>~' (2 parts), got %d parts: %v", len(parts), parts)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Decoy digests — spec §5.4, MUST appear in _sd but have no matching disclosure
+// ---------------------------------------------------------------------------
+
+func TestBuilder_Decoys_AppearInSDArray(t *testing.T) {
+	_, sig := mustIssuerSigner(t)
+
+	const nDecoys = 3
+	serialized, err := Signed(sig).Decoys(nDecoys).Claims(
+		map[string]any{"name": SD("Bob")},
+	).Serialize()
+	if err != nil {
+		t.Fatalf("Serialize: %v", err)
+	}
+
+	sdJWT, err := ParseSigned(serialized, []jose.SignatureAlgorithm{jose.PS256})
+	if err != nil {
+		t.Fatalf("ParseSigned: %v", err)
+	}
+
+	// 1 real disclosure in the tilde-separated string.
+	if len(sdJWT.Disclosures()) != 1 {
+		t.Fatalf("expected 1 real disclosure, got %d", len(sdJWT.Disclosures()))
+	}
+
+	// The _sd array in the raw JWT must contain 1 real + 3 decoy digests = 4 total.
+	var raw map[string]any
+	if err := sdJWT.IssuerJWT().UnsafeClaimsWithoutVerification(&raw); err != nil {
+		t.Fatalf("UnsafeClaimsWithoutVerification: %v", err)
+	}
+	sdArr, ok := raw["_sd"].([]any)
+	if !ok {
+		t.Fatalf("_sd not found or not an array in raw JWT")
+	}
+	want := 1 + nDecoys
+	if len(sdArr) != want {
+		t.Errorf("_sd must contain %d digests (%d real + %d decoys), got %d", want, 1, nDecoys, len(sdArr))
+	}
+}
+
+// ---------------------------------------------------------------------------
+// sd_hash MUST cover the full presentation — spec §4.3.1
+//
+// "The sd_hash value MUST be taken over the US-ASCII bytes of the encoded
+//  SD-JWT, i.e., the Issuer-signed JWT, a tilde character, and zero or more
+//  Disclosures selected for presentation, each followed by a tilde character."
+//
+// In other words: sd_hash = hash(<issuerJWT>~<d1>~...~<dN>~)
+// NOT hash(<issuerJWT>) alone.
+// ---------------------------------------------------------------------------
+
+func TestKBJWT_SDHash_MustCoverFullPresentation(t *testing.T) {
+	issuerKey, issuerSig := mustIssuerSigner(t)
+	holderKey, holderSig := mustHolderSigner(t)
+
+	sdJWT, err := Signed(issuerSig).Claims(
+		map[string]any{
+			"name":  SD("Alice"),
+			"email": SD("alice@example.com"),
+			"cnf":   map[string]any{"jwk": jose.JSONWebKey{Key: holderKey.Public()}},
+		},
+	).Token()
+	if err != nil {
+		t.Fatalf("Token: %v", err)
+	}
+
+	selected := sdJWT.DisclosuresByNames("name") // disclose only name
+
+	// Hash() must cover <issuerJWT>~<d1>~...~<dN>~ per spec §4.3.1.
+	// Verify by computing the expected value manually and comparing.
+	presWithoutKB, err := sdJWT.Serialize(selected, "")
+	if err != nil {
+		t.Fatalf("Present (for sd_hash input): %v", err)
+	}
+	h := sha256.New()
+	h.Write([]byte(presWithoutKB)) // presWithoutKB = issuerJWT~d1~
+	specSDHash := base64.RawURLEncoding.EncodeToString(h.Sum(nil))
+
+	libSDHash, err := sdJWT.Hash(selected)
+	if err != nil {
+		t.Fatalf("sdJWT.Hash(): %v", err)
+	}
+	if libSDHash != specSDHash {
+		t.Errorf(
+			"sdJWT.Hash(selected) = %q\n"+
+				"expected             = %q\n"+
+				"Hash() must cover <issuerJWT>~<d1>~...~<dN>~ (full presentation)",
+			libSDHash, specSDHash,
+		)
+	}
+
+	// Build a KB-JWT with the spec-compliant sd_hash and verify the full flow.
+	kbJWT, err := jwt.Signed(holderSig).Claims(map[string]any{
+		"nonce":   "nonce-1",
+		"aud":     "https://verifier.example.com",
+		"iat":     time.Now().Unix(),
+		"sd_hash": libSDHash,
+	}).Serialize()
+	if err != nil {
+		t.Fatalf("KB-JWT Serialize: %v", err)
+	}
+
+	fullPresentation, err := sdJWT.Serialize(selected, kbJWT)
+	if err != nil {
+		t.Fatalf("Present (full): %v", err)
+	}
+
+	parsed, err := ParseSigned(fullPresentation, []jose.SignatureAlgorithm{jose.PS256, jose.RS256})
+	if err != nil {
+		t.Fatalf("ParseSigned: %v", err)
+	}
+
+	var cnf struct {
+		Cnf struct {
+			JWK jose.JSONWebKey `json:"jwk"`
+		} `json:"cnf"`
+	}
+	if err := parsed.Claims(issuerKey.Public(), &cnf); err != nil {
+		t.Fatalf("issuer Claims: %v", err)
+	}
+
+	var kbClaims map[string]any
+	if err := parsed.KeyBindingJWT().Claims(cnf.Cnf.JWK.Public(), &kbClaims); err != nil {
+		t.Fatalf("KB-JWT Claims: %v", err)
+	}
+	if kbClaims["sd_hash"] != specSDHash {
+		t.Errorf("sd_hash in KB-JWT = %v, want %q", kbClaims["sd_hash"], specSDHash)
+	}
+
+	// Verify the sd_hash is specific to the selected disclosures:
+	// a different disclosure selection must produce a different sd_hash.
+	selected2 := sdJWT.DisclosuresByNames("name", "email")
+	presWithoutKB2, _ := sdJWT.Serialize(selected2, "")
+	h2 := sha256.New()
+	h2.Write([]byte(presWithoutKB2))
+	specSDHash2 := base64.RawURLEncoding.EncodeToString(h2.Sum(nil))
+	if specSDHash == specSDHash2 {
+		t.Error("sd_hash must differ when different disclosures are selected")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// ParseSigned — invalid disclosure element count
+// ---------------------------------------------------------------------------
+
+func TestParseSigned_DisclosureWrongElementCount(t *testing.T) {
+	_, sig := mustIssuerSigner(t)
+
+	// Build a real issuer JWT first (needs valid JWT structure).
+	realToken, err := jwt.Signed(sig).Claims(map[string]any{"sub": "u1"}).Serialize()
+	if err != nil {
+		t.Fatalf("build JWT: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		arr  []any
 	}{
-		{
-			name:  "SHA-256",
-			hash:  sha256.New(),
-			sdAlg: "sha-256",
-		},
-		{
-			name:  "SHA-512",
-			hash:  sha512.New(),
-			sdAlg: "sha-512",
-		},
-	}
+		{"1 element", []any{"only-salt"}},
+		{"4 elements", []any{"salt", "name", "value", "extra"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, _ := json.Marshal(tc.arr)
+			badDisclosure := base64.RawURLEncoding.EncodeToString(b)
+			crafted := realToken + "~" + badDisclosure + "~"
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			serialized, err := Signed(signer).Hash(tt.hash).Disclosures([]Disclosure{disclosure}).Claims(map[string]any{
-				"iss":     "https://issuer.example.com",
-				"sub":     "1234567890",
-				"_sd":     []any{disclosure.MustHash(tt.hash)},
-				"_sd_alg": tt.sdAlg,
-			}).Serialize()
-
-			if err != nil {
-				t.Fatalf("failed to serialize: %v", err)
-			}
-
-			parsed, err := ParseSigned(serialized, []jose.SignatureAlgorithm{jose.PS256}, nil)
-			if err != nil {
-				t.Fatalf("failed to parse: %v", err)
-			}
-
-			var resolvedClaims map[string]any
-			err = parsed.Claims(key.Public(), &resolvedClaims)
-			if err != nil {
-				t.Fatalf("failed to resolve claims: %v", err)
-			}
-
-			if resolvedClaims["test_claim"] != "test value" {
-				t.Errorf("expected test_claim 'test value', got %v", resolvedClaims["test_claim"])
+			_, err := ParseSigned(crafted, []jose.SignatureAlgorithm{jose.PS256})
+			if err == nil {
+				t.Errorf("expected parse error for %s disclosure, got nil", tc.name)
 			}
 		})
 	}
 }
 
-// decodeDisclosure decodes a base64-encoded disclosure string back to a Disclosure.
-func decodeDisclosure(encoded string) (Disclosure, error) {
-	decoded, err := base64.RawURLEncoding.DecodeString(encoded)
-	if err != nil {
-		return Disclosure{}, err
-	}
+// ---------------------------------------------------------------------------
+// Helper — avoids import of "builtin" max for Go <1.21
+// ---------------------------------------------------------------------------
 
-	var disclosureArray []any
-	if err := json.Unmarshal(decoded, &disclosureArray); err != nil {
-		return Disclosure{}, err
+func max(a, b int) int {
+	if a > b {
+		return a
 	}
-
-	disclosure := Disclosure{}
-	switch len(disclosureArray) {
-	case 2:
-		disclosure.Salt = disclosureArray[0].(string)
-		disclosure.Value = disclosureArray[1]
-	case 3:
-		disclosure.Salt = disclosureArray[0].(string)
-		disclosure.ClaimName = disclosureArray[1].(string)
-		disclosure.Value = disclosureArray[2]
-	default:
-		return Disclosure{}, fmt.Errorf("invalid disclosure array length: %d", len(disclosureArray))
-	}
-
-	return disclosure, nil
+	return b
 }
