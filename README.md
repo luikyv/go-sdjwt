@@ -183,14 +183,3 @@ for _, d := range sdJWT.Disclosures() {
     fmt.Println(d.ClaimName(), d.Value())
 }
 ```
-
-## Spec compliance
-
-This library implements [RFC 9814](https://www.rfc-editor.org/rfc/rfc9814). Notable behaviors:
-
-- Disclosures are `base64url([salt, claimName, value])` for object claims and `base64url([salt, value])` for array elements.
-- `_sd_alg` appears only at the top level of the issuer JWT.
-- Duplicate digests in `_sd` are rejected during claim resolution.
-- A disclosed claim name that collides with an existing plain claim is rejected.
-- `sd_hash` covers `<issuerJWT>~<d1>~...~<dN>~` — the exact presentation sent to the verifier, not just the issuer JWT.
-- Default hash algorithm is `sha-256`; `sha-384` and `sha-512` are also supported.
