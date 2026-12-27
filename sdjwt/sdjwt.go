@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hash"
 	"strings"
+	"time"
 
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
@@ -114,15 +115,124 @@ func (t *SDJWT) DisclosuresByNames(names ...string) []Disclosure {
 	return result
 }
 
-// Serialize serializes the SD-JWT for presentation with the given subset of disclosures
-// and an optional key binding JWT string.
-func (t *SDJWT) Serialize(disclosures []Disclosure, kbJWT string) (string, error) {
+// PresentOptions configures a presentation.
+type PresentOptions struct {
+	// KeyBinding appends a Key Binding JWT to the presentation. If nil, the
+	// presentation has no Key Binding JWT.
+	KeyBinding *KeyBindingOptions
+}
+
+// KeyBindingOptions configures the Key Binding JWT of a presentation.
+type KeyBindingOptions struct {
+	// Key is the holder key, the one the SD-JWT is bound to. Required.
+	Key jose.SigningKey
+	// Audience identifies the verifier. Required.
+	Audience string
+	// Nonce is the value the verifier sent, so the presentation can't be
+	// replayed. Required.
+	Nonce string
+	// IssuedAt defaults to the current time.
+	IssuedAt time.Time
+}
+
+// Present serializes the SD-JWT for presentation with the given subset of
+// disclosures. Without key binding, the presentation is
+// <issuerJWT>~<d1>~...~<dN>~. With it, the Key Binding JWT is signed with
+// typ "kb+jwt" and an sd_hash over the presented disclosures, and appended:
+// <issuerJWT>~<d1>~...~<dN>~<kbJWT>.
+func (t *SDJWT) Present(disclosures []Disclosure, opts *PresentOptions) (string, error) {
 	s := t.issuerJWT + "~"
 	for _, d := range disclosures {
 		s += d.Encode() + "~"
 	}
-	s += kbJWT
-	return s, nil
+	if opts == nil || opts.KeyBinding == nil {
+		return s, nil
+	}
+
+	kb := opts.KeyBinding
+	if kb.Key.Key == nil || kb.Audience == "" || kb.Nonce == "" {
+		return "", errors.New("key binding requires a key, an audience and a nonce")
+	}
+	iat := kb.IssuedAt
+	if iat.IsZero() {
+		iat = time.Now()
+	}
+
+	sdHash, err := t.Hash(disclosures)
+	if err != nil {
+		return "", err
+	}
+	signer, err := jose.NewSigner(kb.Key, (&jose.SignerOptions{}).WithType("kb+jwt"))
+	if err != nil {
+		return "", fmt.Errorf("failed to create key binding JWT signer: %w", err)
+	}
+	kbJWT, err := jwt.Signed(signer).Claims(map[string]any{
+		"iat":     iat.Unix(),
+		"aud":     kb.Audience,
+		"nonce":   kb.Nonce,
+		"sd_hash": sdHash,
+	}).Serialize()
+	if err != nil {
+		return "", fmt.Errorf("failed to sign key binding JWT: %w", err)
+	}
+	return s + kbJWT, nil
+}
+
+// KeyBindingVerifyOptions configures the verification of a Key Binding JWT.
+type KeyBindingVerifyOptions struct {
+	// Audience is the verifier's identifier. Required.
+	Audience string
+	// Nonce is the value the verifier sent to the holder. Required.
+	Nonce string
+	// MaxAge limits how long ago the Key Binding JWT may have been issued. Zero
+	// skips the check.
+	MaxAge time.Duration
+	// Leeway allows for clock skew when checking iat.
+	Leeway time.Duration
+}
+
+// VerifyKeyBinding verifies the Key Binding JWT of a presentation with the
+// holder's public key, and checks it was issued for the expected verifier and
+// nonce, over exactly the disclosures presented. How the holder key is found
+// (e.g. the "cnf" claim in SD-JWT VC) is up to the application.
+func (t *SDJWT) VerifyKeyBinding(key any, opts KeyBindingVerifyOptions) error {
+	if t.kbJWT == nil {
+		return errors.New("the presentation has no key binding JWT")
+	}
+	if opts.Audience == "" || opts.Nonce == "" {
+		return errors.New("verifying key binding requires an audience and a nonce")
+	}
+
+	var claims jwt.Claims
+	var kbClaims struct {
+		Nonce  string `json:"nonce"`
+		SDHash string `json:"sd_hash"`
+	}
+	if err := t.kbJWT.Claims(key, &claims, &kbClaims); err != nil {
+		return fmt.Errorf("failed to verify key binding JWT: %w", err)
+	}
+
+	if claims.IssuedAt == nil {
+		return errors.New("key binding JWT must have an iat claim")
+	}
+	if err := claims.ValidateWithLeeway(jwt.Expected{AnyAudience: jwt.Audience{opts.Audience}}, opts.Leeway); err != nil {
+		return fmt.Errorf("invalid key binding JWT: %w", err)
+	}
+	if opts.MaxAge > 0 && time.Since(claims.IssuedAt.Time()) > opts.MaxAge+opts.Leeway {
+		return errors.New("key binding JWT is too old")
+	}
+	if kbClaims.Nonce != opts.Nonce {
+		return errors.New("key binding JWT nonce does not match")
+	}
+
+	sdHash, err := t.Hash(t.disclosures)
+	if err != nil {
+		return err
+	}
+	if kbClaims.SDHash != sdHash {
+		return errors.New("key binding JWT sd_hash does not match the presentation")
+	}
+	return nil
 }
 
 // Claims verifies the issuer JWT signature with key, resolves all present disclosures,
@@ -546,6 +656,10 @@ func (b *builder) transformArray(arr []any) ([]any, []Disclosure, error) {
 
 // ParseSigned parses a serialized SD-JWT (issuer JWT or presentation).
 // The key binding JWT, if present, is parsed using the same sigAlgs.
+//
+// The issuer JWT "typ" header isn't checked, since each application defines
+// its own (e.g. "dc+sd-jwt" for SD-JWT VC). Callers should check it through
+// [SDJWT.IssuerJWT].
 func ParseSigned(s string, algs []jose.SignatureAlgorithm) (*SDJWT, error) {
 	if !strings.Contains(s, "~") {
 		return nil, errors.New("invalid SD-JWT: missing tilde separator")
@@ -557,10 +671,6 @@ func ParseSigned(s string, algs []jose.SignatureAlgorithm) (*SDJWT, error) {
 	issuerToken, err := jwt.ParseSigned(issuerJWT, algs)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse issuer JWT: %w", err)
-	}
-
-	if typeHeader, ok := issuerToken.Headers[0].ExtraHeaders["typ"]; !ok || typeHeader != "sd-jwt" {
-		return nil, errors.New("issuer JWT must have typ header set to 'sd-jwt'")
 	}
 
 	var rawClaims struct {

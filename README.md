@@ -1,6 +1,6 @@
 # go-sdjwt
 
-A Go implementation of [SD-JWT (RFC 9814)](https://www.rfc-editor.org/rfc/rfc9814), the selective disclosure standard for JWTs.
+A Go implementation of [SD-JWT (RFC 9901)](https://www.rfc-editor.org/rfc/rfc9901), the selective disclosure standard for JWTs.
 
 SD-JWT lets an issuer create a signed credential where individual claims can be independently disclosed. The holder later presents only the subset of claims the verifier needs, without the issuer's involvement and without breaking the cryptographic integrity of the credential.
 
@@ -106,39 +106,27 @@ sdJWT.Claims(issuerKey.Public(), &base, &extra)
 
 ### Holder: build a presentation
 
-The holder selects which disclosures to reveal and attaches a key-binding JWT to bind the presentation to a specific verifier request.
+The holder selects which disclosures to reveal and can attach a key-binding JWT to bind the presentation to a specific verifier request.
 
-The `sd_hash` claim in the key-binding JWT **must** cover the exact set of disclosures being presented (per spec §4.3.1), so disclosures must be selected before computing it.
+`Present` signs the key-binding JWT with the holder key, sets `typ` to `kb+jwt`, and computes `sd_hash` over the exact disclosures presented (per spec §4.3.1).
 
 ```go
-// 1. Select the disclosures to present.
 selected := sdJWT.DisclosuresByNames("name", "email")
 
-// 2. Compute sd_hash over the presentation that will be sent.
-//    Hash() covers: <issuerJWT>~<d1>~...~<dN>~
-sdHash, err := sdJWT.Hash(selected)
-
-// 3. Build the key-binding JWT.
-holderSigner, _ := jose.NewSigner(
-    jose.SigningKey{Algorithm: jose.RS256, Key: holderKey},
-    (&jose.SignerOptions{}).WithType("kb+jwt"),
-)
-kbJWT, _ := jwt.Signed(holderSigner).Claims(map[string]any{
-    "nonce":   nonce,                          // from verifier.
-    "aud":     "https://verifier.example.com", // verifier's identifier.
-    "iat":     time.Now().Unix(),
-    "sd_hash": sdHash,
-}).Serialize()
-
-// 4. Build the presentation.
-presentation, err := sdJWT.Serialize(selected, kbJWT)
+presentation, err := sdJWT.Present(selected, &sdjwt.PresentOptions{
+    KeyBinding: &sdjwt.KeyBindingOptions{
+        Key:      jose.SigningKey{Algorithm: jose.RS256, Key: holderKey},
+        Audience: "https://verifier.example.com", // verifier's identifier.
+        Nonce:    nonce,                          // from verifier.
+    },
+})
 // presentation: <issuerJWT>~<d1>~<d2>~<kbJWT>
 ```
 
-To present without key binding (no `kbJWT`), pass an empty string:
+To present without key binding, pass nil options:
 
 ```go
-presentation, err := sdJWT.Serialize(selected, "")
+presentation, err := sdJWT.Present(selected, nil)
 // presentation: <issuerJWT>~<d1>~<d2>~
 ```
 
@@ -161,12 +149,13 @@ var cnf struct {
 }
 if err := parsed.Claims(issuerKey.Public(), &claims, &cnf); err != nil { ... }
 
-// Verify the key-binding JWT with the holder's key.
-if kb := parsed.KeyBindingJWT(); kb != nil {
-    var kbClaims map[string]any
-    if err := kb.Claims(cnf.Cnf.JWK.Public(), &kbClaims); err != nil { ... }
-    // validate kbClaims["nonce"], kbClaims["aud"], kbClaims["iat"], kbClaims["sd_hash"]
-}
+// Verify the key-binding JWT with the holder's key. This checks its
+// signature, aud, nonce, iat and that sd_hash covers the presented disclosures.
+err = parsed.VerifyKeyBinding(cnf.Cnf.JWK.Public().Key, sdjwt.KeyBindingVerifyOptions{
+    Audience: "https://verifier.example.com",
+    Nonce:    nonce,
+    MaxAge:   5 * time.Minute,
+})
 ```
 
 ## Disclosure helpers

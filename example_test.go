@@ -78,13 +78,6 @@ func Example() {
 	fmt.Printf("Resolved claims:\n%s\n\n", string(resolvedJSON))
 
 	// ========================= Holder Presentation =========================
-	holderSignerOpts := (&jose.SignerOptions{}).WithType("JWT")
-	holderSigner, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: holderKey}, holderSignerOpts)
-	if err != nil {
-		panic(err)
-	}
-
-	// Select disclosures first; sd_hash must cover the presented disclosures (spec §4.3.1).
 	presentedDisclosures := sdJWT.DisclosuresByNames("name", "address", "street", "zip")
 	for _, d := range sdJWT.Disclosures() {
 		if d.ClaimName() == "" { // array elements
@@ -92,21 +85,13 @@ func Example() {
 		}
 	}
 
-	sdHash, err := sdJWT.Hash(presentedDisclosures)
-	if err != nil {
-		panic(err)
-	}
-	keyBindingJWT, err := jwt.Signed(holderSigner).Claims(map[string]any{
-		"nonce":   "1234567890",
-		"aud":     "https://verifier.luikyv.com",
-		"iat":     time.Now().Unix(),
-		"sd_hash": sdHash,
-	}).Serialize()
-	if err != nil {
-		panic(err)
-	}
-
-	presentation, err := sdJWT.Serialize(presentedDisclosures, keyBindingJWT)
+	presentation, err := sdJWT.Present(presentedDisclosures, &sdjwt.PresentOptions{
+		KeyBinding: &sdjwt.KeyBindingOptions{
+			Key:      jose.SigningKey{Algorithm: jose.RS256, Key: holderKey},
+			Audience: "https://verifier.luikyv.com",
+			Nonce:    "1234567890",
+		},
+	})
 	if err != nil {
 		panic(err)
 	}
@@ -121,10 +106,6 @@ func Example() {
 		panic(err)
 	}
 
-	if verifierSDJWT.KeyBindingJWT() == nil {
-		panic("key binding JWT is nil")
-	}
-
 	var verifierResolvedClaims map[string]any
 	var confirmation struct {
 		Confirmation struct {
@@ -135,8 +116,11 @@ func Example() {
 		panic(err)
 	}
 
-	var keyBindingResolvedClaims map[string]any
-	if err := verifierSDJWT.KeyBindingJWT().Claims(confirmation.Confirmation.JWK.Public(), &keyBindingResolvedClaims); err != nil {
+	if err := verifierSDJWT.VerifyKeyBinding(confirmation.Confirmation.JWK.Public().Key, sdjwt.KeyBindingVerifyOptions{
+		Audience: "https://verifier.luikyv.com",
+		Nonce:    "1234567890",
+		MaxAge:   5 * time.Minute,
+	}); err != nil {
 		panic(err)
 	}
 
@@ -145,10 +129,4 @@ func Example() {
 		panic(err)
 	}
 	fmt.Printf("Verifier resolved claims:\n%s\n\n", string(verifierJSON))
-
-	keyBindingJSON, err := json.MarshalIndent(keyBindingResolvedClaims, "", "  ")
-	if err != nil {
-		panic(err)
-	}
-	fmt.Printf("Key binding claims:\n%s\n\n", string(keyBindingJSON))
 }

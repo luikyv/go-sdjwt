@@ -32,17 +32,21 @@ func mustIssuerSigner(t *testing.T) (*rsa.PrivateKey, jose.Signer) {
 	return key, sig
 }
 
-func mustHolderSigner(t *testing.T) (*rsa.PrivateKey, jose.Signer) {
+func mustHolderKey(t *testing.T) *rsa.PrivateKey {
 	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatalf("generate holder key: %v", err)
 	}
-	sig, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: key}, nil)
-	if err != nil {
-		t.Fatalf("create holder signer: %v", err)
-	}
-	return key, sig
+	return key
+}
+
+func keyBinding(holderKey *rsa.PrivateKey, nonce string) *PresentOptions {
+	return &PresentOptions{KeyBinding: &KeyBindingOptions{
+		Key:      jose.SigningKey{Algorithm: jose.RS256, Key: holderKey},
+		Audience: "https://verifier.example.com",
+		Nonce:    nonce,
+	}}
 }
 
 // ---------------------------------------------------------------------------
@@ -446,7 +450,7 @@ func TestParseSigned_InvalidInput(t *testing.T) {
 
 func TestParseSigned_WithKeyBindingJWT(t *testing.T) {
 	issuerKey, issuerSig := mustIssuerSigner(t)
-	_, holderSig := mustHolderSigner(t)
+	holderKey := mustHolderKey(t)
 
 	serialized, err := Signed(issuerSig).Claims(
 		map[string]any{"iss": "https://issuer.example.com", "name": SD("Alice")},
@@ -460,22 +464,7 @@ func TestParseSigned_WithKeyBindingJWT(t *testing.T) {
 		t.Fatalf("ParseSigned: %v", err)
 	}
 
-	sdHash, err := sdJWT.Hash(sdJWT.Disclosures())
-	if err != nil {
-		t.Fatalf("Hash: %v", err)
-	}
-
-	kbJWT, err := jwt.Signed(holderSig).Claims(map[string]any{
-		"nonce":   "nonce-1",
-		"aud":     "https://verifier.example.com",
-		"iat":     time.Now().Unix(),
-		"sd_hash": sdHash,
-	}).Serialize()
-	if err != nil {
-		t.Fatalf("create KB-JWT: %v", err)
-	}
-
-	presentation, err := sdJWT.Serialize(sdJWT.Disclosures(), kbJWT)
+	presentation, err := sdJWT.Present(sdJWT.Disclosures(), keyBinding(holderKey, "nonce-1"))
 	if err != nil {
 		t.Fatalf("Present: %v", err)
 	}
@@ -602,7 +591,7 @@ func TestSDJWT_SelectivePresentation(t *testing.T) {
 	}
 
 	selected := sdJWT.DisclosuresByNames("name", "email")
-	presentation, err := sdJWT.Serialize(selected, "")
+	presentation, err := sdJWT.Present(selected, nil)
 	if err != nil {
 		t.Fatalf("Present: %v", err)
 	}
@@ -743,7 +732,7 @@ func TestBuilder_Token(t *testing.T) {
 
 func TestFullEndToEnd(t *testing.T) {
 	issuerKey, issuerSig := mustIssuerSigner(t)
-	holderKey, holderSig := mustHolderSigner(t)
+	holderKey := mustHolderKey(t)
 
 	// Issuance.
 	serialized, err := Signed(issuerSig).Claims(
@@ -793,22 +782,7 @@ func TestFullEndToEnd(t *testing.T) {
 		}
 	}
 
-	// Build key-binding JWT.
-	sdHash, err := holderSDJWT.Hash(selected)
-	if err != nil {
-		t.Fatalf("Hash: %v", err)
-	}
-	kbJWT, err := jwt.Signed(holderSig).Claims(map[string]any{
-		"nonce":   "nonce-abc",
-		"aud":     "https://verifier.example.com",
-		"iat":     time.Now().Unix(),
-		"sd_hash": sdHash,
-	}).Serialize()
-	if err != nil {
-		t.Fatalf("KB-JWT Serialize: %v", err)
-	}
-
-	presentation, err := holderSDJWT.Serialize(selected, kbJWT)
+	presentation, err := holderSDJWT.Present(selected, keyBinding(holderKey, "nonce-abc"))
 	if err != nil {
 		t.Fatalf("Present: %v", err)
 	}
@@ -864,13 +838,12 @@ func TestFullEndToEnd(t *testing.T) {
 		t.Errorf("FR not found in nationalities: %v", nats)
 	}
 
-	// Verify KB-JWT with holder's public key.
-	var kbClaims map[string]any
-	if err := verSDJWT.KeyBindingJWT().Claims(cnfWrapper.Cnf.JWK.Public(), &kbClaims); err != nil {
-		t.Fatalf("KB-JWT Claims: %v", err)
-	}
-	if kbClaims["sd_hash"] != sdHash {
-		t.Errorf("sd_hash mismatch: expected %s, got %v", sdHash, kbClaims["sd_hash"])
+	if err := verSDJWT.VerifyKeyBinding(cnfWrapper.Cnf.JWK.Public().Key, KeyBindingVerifyOptions{
+		Audience: "https://verifier.example.com",
+		Nonce:    "nonce-abc",
+		MaxAge:   time.Minute,
+	}); err != nil {
+		t.Fatalf("VerifyKeyBinding: %v", err)
 	}
 }
 
@@ -1179,7 +1152,7 @@ func TestPresent_Format_NoKBJWT(t *testing.T) {
 		t.Fatalf("Token: %v", err)
 	}
 
-	presentation, err := sdJWT.Serialize(sdJWT.Disclosures(), "")
+	presentation, err := sdJWT.Present(sdJWT.Disclosures(), nil)
 	if err != nil {
 		t.Fatalf("Present: %v", err)
 	}
@@ -1200,7 +1173,7 @@ func TestPresent_Format_NoKBJWT(t *testing.T) {
 
 func TestPresent_Format_WithKBJWT(t *testing.T) {
 	_, issuerSig := mustIssuerSigner(t)
-	_, holderSig := mustHolderSigner(t)
+	holderKey := mustHolderKey(t)
 
 	sdJWT, err := Signed(issuerSig).Claims(
 		map[string]any{"x": SD("y")},
@@ -1209,20 +1182,7 @@ func TestPresent_Format_WithKBJWT(t *testing.T) {
 		t.Fatalf("Token: %v", err)
 	}
 
-	sdHash, err := sdJWT.Hash(sdJWT.Disclosures())
-	if err != nil {
-		t.Fatalf("Hash: %v", err)
-	}
-
-	kbJWT, err := jwt.Signed(holderSig).Claims(map[string]any{
-		"nonce": "n1", "aud": "https://verifier.example.com",
-		"iat": time.Now().Unix(), "sd_hash": sdHash,
-	}).Serialize()
-	if err != nil {
-		t.Fatalf("KB-JWT Serialize: %v", err)
-	}
-
-	presentation, err := sdJWT.Serialize(sdJWT.Disclosures(), kbJWT)
+	presentation, err := sdJWT.Present(sdJWT.Disclosures(), keyBinding(holderKey, "n1"))
 	if err != nil {
 		t.Fatalf("Present: %v", err)
 	}
@@ -1236,8 +1196,12 @@ func TestPresent_Format_WithKBJWT(t *testing.T) {
 	if len(parts) != 3 {
 		t.Errorf("expected 3 tilde-separated parts (issuerJWT + 1 disclosure + KB-JWT), got %d", len(parts))
 	}
-	if parts[len(parts)-1] != kbJWT {
-		t.Errorf("last part must be the KB-JWT\n got  %q\n want %q", parts[len(parts)-1], kbJWT)
+	kbJWT, err := jwt.ParseSigned(parts[len(parts)-1], []jose.SignatureAlgorithm{jose.RS256})
+	if err != nil {
+		t.Fatalf("last part must be the KB-JWT: %v", err)
+	}
+	if typ := kbJWT.Headers[0].ExtraHeaders["typ"]; typ != "kb+jwt" {
+		t.Errorf("KB-JWT typ = %v, want kb+jwt", typ)
 	}
 }
 
@@ -1252,7 +1216,7 @@ func TestPresent_NoDisclosures(t *testing.T) {
 	}
 
 	// Present with no disclosures — holder reveals nothing.
-	presentation, err := sdJWT.Serialize(nil, "")
+	presentation, err := sdJWT.Present(nil, nil)
 	if err != nil {
 		t.Fatalf("Present(nil): %v", err)
 	}
@@ -1263,6 +1227,100 @@ func TestPresent_NoDisclosures(t *testing.T) {
 	parts := strings.Split(presentation, "~")
 	if len(parts) != 2 || parts[1] != "" {
 		t.Errorf("expected '<issuerJWT>~' (2 parts), got %d parts: %v", len(parts), parts)
+	}
+}
+
+func TestPresent_KeyBindingRequiresKeyAudienceAndNonce(t *testing.T) {
+	_, sig := mustIssuerSigner(t)
+	holderKey := mustHolderKey(t)
+
+	sdJWT, err := Signed(sig).Claims(map[string]any{"name": SD("Alice")}).Token()
+	if err != nil {
+		t.Fatalf("Token: %v", err)
+	}
+
+	key := jose.SigningKey{Algorithm: jose.RS256, Key: holderKey}
+	cases := map[string]KeyBindingOptions{
+		"no key":      {Audience: "https://verifier.example.com", Nonce: "n1"},
+		"no audience": {Key: key, Nonce: "n1"},
+		"no nonce":    {Key: key, Audience: "https://verifier.example.com"},
+	}
+	for name, kb := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := sdJWT.Present(sdJWT.Disclosures(), &PresentOptions{KeyBinding: &kb}); err == nil {
+				t.Error("expected an error")
+			}
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// VerifyKeyBinding
+// ---------------------------------------------------------------------------
+
+func TestVerifyKeyBinding(t *testing.T) {
+	_, issuerSig := mustIssuerSigner(t)
+	holderKey := mustHolderKey(t)
+	otherKey := mustHolderKey(t)
+
+	sdJWT, err := Signed(issuerSig).Claims(
+		map[string]any{"name": SD("Alice"), "email": SD("alice@example.com")},
+	).Token()
+	if err != nil {
+		t.Fatalf("Token: %v", err)
+	}
+	selected := sdJWT.DisclosuresByNames("name")
+
+	present := func(t *testing.T, opts *PresentOptions) string {
+		t.Helper()
+		presentation, err := sdJWT.Present(selected, opts)
+		if err != nil {
+			t.Fatalf("Present: %v", err)
+		}
+		return presentation
+	}
+	valid := present(t, keyBinding(holderKey, "nonce-1"))
+	old := keyBinding(holderKey, "nonce-1")
+	old.KeyBinding.IssuedAt = time.Now().Add(-time.Hour)
+
+	// Adding a disclosure after signing must break the sd_hash.
+	email, _ := sdJWT.DisclosureByName("email")
+	tampered := strings.Replace(valid, "~"+selected[0].Encode()+"~", "~"+selected[0].Encode()+"~"+email.Encode()+"~", 1)
+
+	opts := KeyBindingVerifyOptions{Audience: "https://verifier.example.com", Nonce: "nonce-1", MaxAge: time.Minute}
+	cases := []struct {
+		name         string
+		presentation string
+		key          any
+		opts         KeyBindingVerifyOptions
+		wantErr      string
+	}{
+		{name: "valid", presentation: valid, key: &holderKey.PublicKey, opts: opts},
+		{name: "no key binding JWT", presentation: present(t, nil), key: &holderKey.PublicKey, opts: opts, wantErr: "no key binding JWT"},
+		{name: "wrong key", presentation: valid, key: &otherKey.PublicKey, opts: opts, wantErr: "failed to verify"},
+		{name: "wrong audience", presentation: valid, key: &holderKey.PublicKey, opts: KeyBindingVerifyOptions{Audience: "https://other.example.com", Nonce: "nonce-1"}, wantErr: "invalid key binding JWT"},
+		{name: "wrong nonce", presentation: valid, key: &holderKey.PublicKey, opts: KeyBindingVerifyOptions{Audience: "https://verifier.example.com", Nonce: "nonce-2"}, wantErr: "nonce"},
+		{name: "too old", presentation: present(t, old), key: &holderKey.PublicKey, opts: opts, wantErr: "too old"},
+		{name: "tampered disclosures", presentation: tampered, key: &holderKey.PublicKey, opts: opts, wantErr: "sd_hash"},
+		{name: "missing audience and nonce", presentation: valid, key: &holderKey.PublicKey, opts: KeyBindingVerifyOptions{}, wantErr: "requires an audience and a nonce"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed, err := ParseSigned(tc.presentation, []jose.SignatureAlgorithm{jose.PS256, jose.RS256})
+			if err != nil {
+				t.Fatalf("ParseSigned: %v", err)
+			}
+			err = parsed.VerifyKeyBinding(tc.key, tc.opts)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Errorf("VerifyKeyBinding: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("expected error containing %q, got: %v", tc.wantErr, err)
+			}
+		})
 	}
 }
 
@@ -1319,7 +1377,7 @@ func TestBuilder_Decoys_AppearInSDArray(t *testing.T) {
 
 func TestKBJWT_SDHash_MustCoverFullPresentation(t *testing.T) {
 	issuerKey, issuerSig := mustIssuerSigner(t)
-	holderKey, holderSig := mustHolderSigner(t)
+	holderKey := mustHolderKey(t)
 
 	sdJWT, err := Signed(issuerSig).Claims(
 		map[string]any{
@@ -1336,7 +1394,7 @@ func TestKBJWT_SDHash_MustCoverFullPresentation(t *testing.T) {
 
 	// Hash() must cover <issuerJWT>~<d1>~...~<dN>~ per spec §4.3.1.
 	// Verify by computing the expected value manually and comparing.
-	presWithoutKB, err := sdJWT.Serialize(selected, "")
+	presWithoutKB, err := sdJWT.Present(selected, nil)
 	if err != nil {
 		t.Fatalf("Present (for sd_hash input): %v", err)
 	}
@@ -1357,18 +1415,8 @@ func TestKBJWT_SDHash_MustCoverFullPresentation(t *testing.T) {
 		)
 	}
 
-	// Build a KB-JWT with the spec-compliant sd_hash and verify the full flow.
-	kbJWT, err := jwt.Signed(holderSig).Claims(map[string]any{
-		"nonce":   "nonce-1",
-		"aud":     "https://verifier.example.com",
-		"iat":     time.Now().Unix(),
-		"sd_hash": libSDHash,
-	}).Serialize()
-	if err != nil {
-		t.Fatalf("KB-JWT Serialize: %v", err)
-	}
-
-	fullPresentation, err := sdJWT.Serialize(selected, kbJWT)
+	// Present with key binding and check the KB-JWT carries the spec-compliant sd_hash.
+	fullPresentation, err := sdJWT.Present(selected, keyBinding(holderKey, "nonce-1"))
 	if err != nil {
 		t.Fatalf("Present (full): %v", err)
 	}
@@ -1398,7 +1446,7 @@ func TestKBJWT_SDHash_MustCoverFullPresentation(t *testing.T) {
 	// Verify the sd_hash is specific to the selected disclosures:
 	// a different disclosure selection must produce a different sd_hash.
 	selected2 := sdJWT.DisclosuresByNames("name", "email")
-	presWithoutKB2, _ := sdJWT.Serialize(selected2, "")
+	presWithoutKB2, _ := sdJWT.Present(selected2, nil)
 	h2 := sha256.New()
 	h2.Write([]byte(presWithoutKB2))
 	specSDHash2 := base64.RawURLEncoding.EncodeToString(h2.Sum(nil))
